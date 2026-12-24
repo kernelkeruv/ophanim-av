@@ -3,8 +3,7 @@
 
 A local-first media review application built around libVLC, Faster-Whisper, PySide6, OpenCV and Ultralytics. It indexes audio and video, creates timed transcripts, provides clickable word seeking, detects scenes, motion and objects, and preserves original media as read-only input.
 
-<img width="1600" height="900" alt="image" src="https://github.com/user-attachments/assets/7ae0bb96-e5f6-4ec6-8c31-77114bea4508" />
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/a1bf8222-ec2e-4ce9-8290-b00fe8dbb4ae" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/01505501-954d-4a64-a8b4-989f5d2b4b82" />
 
 
 ## Privacy boundary
