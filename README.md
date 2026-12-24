@@ -93,9 +93,11 @@ The installer fetches checksum-pinned [sherpa-onnx models](https://k2-fsa.github
 
 ### Edit and export video
 
-Hold **Ctrl** and scroll up or down over the picture to zoom at the pointer from 1× to 8×. Drag the zoomed picture to pan. Click **Fit** beside the zoom level to show the whole frame again. The recording's right-click menu and **Video edits** provide clockwise, counterclockwise and 180° rotation, horizontal and vertical flips, and brightness, contrast and gamma sliders. **Fit entire frame** clears the crop. **Reset all edits** restores the original view. Edits for each file are kept while the window stays open.
+Hold **Ctrl** and scroll over the picture to zoom at the pointer from 1× to 8×. As you zoom in, the picture expands into the black space above and below it or on either side. Right-click the picture and choose **Fill playback pane** to zoom directly to the edges while keeping the original proportions. The pane clips the excess at the sides or top and bottom. Drag to pan. Click **Fit** beside the zoom level to see the whole frame again.
 
-Choose **Save edited copy…** or **Ctrl+Shift+S** for a new H.264 MP4. The crop and color adjustments apply to the exported video. Zoom uses the selected pixels at native resolution, with up to one padding pixel per axis for encoding. FFmpeg copies compatible audio tracks and converts other audio to AAC. The default destination is an **Ophanim edits** folder beside the source. The export contains the selected video and its audio tracks. Review captions and interactive detection boxes are display overlays. If an annotated preview is open in the main edit menu, its baked-in annotations are part of the video being saved.
+The recording's right-click menu and **Video edits** provide clockwise, counterclockwise and 180° rotation, horizontal and vertical flips, and brightness, contrast and gamma sliders. **Fit entire frame** clears the crop. **Reset all edits** restores the original view. Edits for each file are kept while the window stays open.
+
+Choose **Save edited copy…** or **Ctrl+Shift+S** for a new H.264 MP4. The crop and color adjustments apply to the exported video. A zoomed export uses the visible portion of the picture at the time you start saving, at native resolution with up to one padding pixel per axis for encoding. FFmpeg copies compatible audio tracks and converts other audio to AAC. The default destination is an **Ophanim edits** folder beside the source. The export contains the selected video and its audio tracks. Review captions and interactive detection boxes are display overlays. If an annotated preview is open in the main edit menu, its baked-in annotations are part of the video being saved.
 
 ### Clean missing videos from the catalog
 

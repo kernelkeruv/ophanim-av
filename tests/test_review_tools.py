@@ -19,6 +19,7 @@ from review_bookmarks import (
 from review_library import add_label, load_recordings, saved_labels
 from speaker_review import SpeakerReview, load_review, save_review
 from video_editor import VideoCanvas
+from video_edits import VideoEdits
 
 
 class ReviewTests(unittest.TestCase):
@@ -134,6 +135,67 @@ class ControlTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def canvas(self, width=790, height=632):
+        canvas = VideoCanvas()
+        self.addCleanup(canvas.close)
+        canvas.resize(width, height)
+        canvas.image = QImage(1600, 900, QImage.Format_RGB32)
+        canvas.image.fill(Qt.green)
+        return canvas
+
+    def test_zoom_uses_letterbox_area_and_fit_restores_it(self):
+        canvas = self.canvas()
+        fitted = canvas.image_rect()
+        self.assertAlmostEqual(fitted.height(), 444.375)
+        canvas.set_edits(VideoEdits().viewport(1.12, .5, .5))
+        self.assertAlmostEqual(canvas.image_rect().height(), fitted.height() * 1.12)
+        for factor in (3.05, 4.03):
+            canvas.set_edits(VideoEdits().viewport(factor, .5, .5))
+            self.assertEqual(canvas.image_rect().toRect(), canvas.rect())
+            self.assertAlmostEqual(canvas._frame_rect().width() / canvas._frame_rect().height(), 16/9)
+            picture = canvas.grab().toImage()
+            for y in (0, picture.height()-1):
+                self.assertEqual(picture.pixelColor(picture.width()//2, y).name(), "#00ff00")
+        canvas.set_edits(canvas.edits.viewport(1, .5, .5))
+        self.assertEqual(canvas.image_rect(), fitted)
+        self.assertIsNone(canvas.export_crop())
+
+    def test_fill_rotated_picture_and_pan_to_edges_after_resize(self):
+        canvas = self.canvas(800, 600)
+        canvas.set_edits(canvas.edits.rotate(1))
+        self.assertLess(canvas.image_rect().width(), 400)
+        canvas.fill_pane()
+        self.assertEqual(canvas.image_rect().toRect(), canvas.rect())
+        self.assertEqual(canvas.export_crop(), (0, 463, 900, 675))
+        canvas.resize(650, 620)
+        canvas.show()
+        self.app.processEvents()
+        for y in (-1200, 1800):
+            QTest.mousePress(canvas, Qt.LeftButton, Qt.NoModifier, QPoint(325, 310))
+            QTest.mouseMove(canvas, QPoint(325, y))
+            QTest.mouseRelease(canvas, Qt.LeftButton, Qt.NoModifier, QPoint(325, y))
+            self.assertEqual(canvas.image_rect().toRect(), canvas.rect())
+            crop = canvas.export_crop()
+            self.assertEqual(crop[1], 1600 - crop[3] if y < 0 else 0)
+
+    def test_cursor_anchor_in_newly_visible_area_and_export_crop(self):
+        canvas = self.canvas(800, 600)
+        canvas.set_edits(canvas.edits.viewport(2, .5, .5))
+        self.assertEqual(canvas.export_crop(), (400, 150, 800, 600))
+        pointer = QPointF(240, 40)
+        def source_point():
+            rect = canvas._frame_rect()
+            return ((pointer.x()-rect.x()) / rect.width(), (pointer.y()-rect.y()) / rect.height())
+        before = source_point()
+        canvas.zoom_by(1, pointer)
+        self.assertEqual(canvas.edits.zoom, 2.5)
+        for a, b in zip(before, source_point()):
+            self.assertAlmostEqual(a, b)
+        canvas.zoom_by(-1, pointer)
+        self.assertEqual(canvas.export_crop(), (400, 150, 800, 600))
+        canvas.resize(800, 450)
+        self.assertEqual(canvas.export_crop(), (400, 225, 800, 450))
 
     def test_wheel_stays_on_source_pixel_and_ignores_black_bars(self):
         canvas = VideoCanvas()

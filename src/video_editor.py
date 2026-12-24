@@ -60,7 +60,6 @@ class VideoCanvas(W.QWidget):
     def set_edits(self, edits):
         if self.edits != edits:
             self.edits = edits
-            self._key = None
             self.setCursor(C.Qt.CursorShape.OpenHandCursor if edits.zoom > 1 else C.Qt.CursorShape.ArrowCursor)
             self.update()
             self.edited.emit()
@@ -69,14 +68,13 @@ class VideoCanvas(W.QWidget):
         image, edits = self._image, self.edits
         if image.isNull():
             return image
-        key = (image.cacheKey(), edits)
+        # Zoom and pan change only the paint rectangle, not the frame pixels.
+        key = (image.cacheKey(), edits.turns, edits.mirrored, edits.tones)
         if key != self._key:
             if edits.turns:
                 image = image.transformed(G.QTransform().rotate(edits.turns * 90))
             if edits.mirrored:
                 image = image.mirrored(True, False)
-            if edits.zoom > 1:
-                image = image.copy(*edits.crop(image.width(), image.height()))
             if edits.tones != (0, 100, 100):
                 import numpy as np
                 image = image.convertToFormat(G.QImage.Format.Format_RGB888)
@@ -92,13 +90,31 @@ class VideoCanvas(W.QWidget):
             self._key, self._rendered = key, image
         return self._rendered
 
-    def image_rect(self):
-        image = self.rendered()
-        if image.isNull():
+    def _oriented_size(self):
+        w, h = self.image.width(), self.image.height()
+        return (h, w) if self.edits.turns % 2 else (w, h)
+
+    def _frame_rect(self):
+        if self.image.isNull() or not self.width() or not self.height():
             return C.QRectF()
-        scale = min(self.width() / image.width(), self.height() / image.height())
-        w, h = image.width()*scale, image.height()*scale
-        return C.QRectF((self.width()-w)/2, (self.height()-h)/2, w, h)
+        return C.QRectF(*self.edits.frame_rect(*self._oriented_size(), self.width(), self.height()))
+
+    def image_rect(self):
+        """Only the visible picture can receive wheel gestures or hold subtitles."""
+        return self._frame_rect().intersected(C.QRectF(self.rect()))
+
+    def export_crop(self):
+        if self.edits.zoom <= 1 or self.image.isNull():
+            return None
+        return self.edits.crop(*self._oriented_size(), (self.width(), self.height()))
+
+    def fill_pane(self):
+        if self.image.isNull() or not self.width() or not self.height():
+            return
+        w, h = self._oriented_size()
+        sx, sy = self.width() / w, self.height() / h
+        self.drag = None
+        self.set_edits(self.edits.viewport(max(sx, sy) / min(sx, sy), .5, .5))
 
     def paintEvent(self, event):
         painter = G.QPainter(self)
@@ -112,9 +128,11 @@ class VideoCanvas(W.QWidget):
         if self.image.isNull():
             return
         painter.setRenderHint(G.QPainter.RenderHint.SmoothPixmapTransform)
-        rect = self.image_rect()
-        painter.drawImage(rect, self.rendered())
+        # Qt clips the enlarged picture at the widget edges, including the
+        # space above/below or beside the fitted 1x image.
+        painter.drawImage(self._frame_rect(), self.rendered())
         if self.caption:
+            rect = self.image_rect()
             font = painter.font()
             font.setPixelSize(round(clamp(rect.height() * .043, 15, 54)))
             font.setWeight(G.QFont.Weight.DemiBold)
@@ -132,18 +150,20 @@ class VideoCanvas(W.QWidget):
             painter.drawText(box, flags, self.caption)
 
     def zoom_by(self, steps, position=None):
-        rect, old = self.image_rect(), self.edits
-        if position is not None and (rect.isEmpty() or not rect.contains(position)):
+        rect, old = self._frame_rect(), self.edits
+        if rect.isEmpty() or (position is not None and not rect.contains(position)):
             return
-        x = y = 0.0
-        if position is not None:
-            x = (position.x()-rect.left())/rect.width() - 0.5
-            y = (position.y()-rect.top())/rect.height() - 0.5
         zoom = clamp(old.zoom * 1.25 ** clamp(steps, -16, 16), 1.0, 8.0)
-        # Keep center + pointer_offset / zoom fixed in source coordinates.
-        delta = 1/old.zoom - 1/zoom
+        if zoom == old.zoom:
+            return
+        center = C.QRectF(self.rect()).center()
+        pointer = position if position is not None else center
+        # Keep the same point in the full frame under the cursor, even after
+        # an edge was clamped by a pan, rotation or window resize.
+        offset = (pointer - center) * (old.zoom / zoom)
+        point = pointer - rect.topLeft() - offset
         self.drag = None
-        self.set_edits(old.viewport(zoom, old.center_x + x*delta, old.center_y + y*delta))
+        self.set_edits(old.viewport(zoom, point.x() / rect.width(), point.y() / rect.height()))
 
     def wheelEvent(self, event):
         if event.modifiers() & C.Qt.KeyboardModifier.ControlModifier and not self.image.isNull():
@@ -156,7 +176,7 @@ class VideoCanvas(W.QWidget):
 
     def mousePressEvent(self, event):
         if self.edits.zoom > 1 and event.button() == C.Qt.MouseButton.LeftButton:
-            self.drag = event.position(), self.edits
+            self.drag = event.position(), self._frame_rect()
             self.setCursor(C.Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
@@ -164,12 +184,10 @@ class VideoCanvas(W.QWidget):
 
     def mouseMoveEvent(self, event):
         if self.drag and self.edits.zoom > 1:
-            start, old = self.drag
-            rect = self.image_rect()
+            start, rect = self.drag
             if not rect.isEmpty():
-                distance = event.position()-start
-                self.set_edits(old.viewport(old.zoom, old.center_x-distance.x()/rect.width()/old.zoom,
-                                            old.center_y-distance.y()/rect.height()/old.zoom))
+                point = C.QRectF(self.rect()).center() - rect.topLeft() - (event.position() - start)
+                self.set_edits(self.edits.viewport(self.edits.zoom, point.x() / rect.width(), point.y() / rect.height()))
                 self.setCursor(C.Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
@@ -204,6 +222,7 @@ class VideoEditor(C.QObject):
             ("Flip vertically", lambda: self.change(self.canvas.edits.flip(vertical=True))),
             ("", None),
             ("Zoom in", lambda: canvas.zoom_by(1)), ("Zoom out", lambda: canvas.zoom_by(-1)),
+            ("Fill playback pane", canvas.fill_pane),
             ("Fit entire frame", lambda: self.change(self.canvas.edits.viewport(1, 0.5, 0.5))),
             ("Brightness, contrast and gamma…", self.adjust),
         ):
@@ -342,6 +361,7 @@ class VideoEditor(C.QObject):
         self.cancelled, self.errors = False, b""
         self.probing, self.probe_data = True, bytearray()
         self.encoder, self.export_edits = program, edits
+        self.export_crop = self.canvas.export_crop()
         self.export_track = self.video_track()
         proc = self.process = C.QProcess(self)
         proc.readyReadStandardError.connect(self.read_error)
@@ -390,7 +410,8 @@ class VideoEditor(C.QObject):
             self.progress()
             try:
                 streams = json.loads(self.probe_data)["streams"]
-                args = self.export_edits.export_args(self.export_source, self.temporary, streams, self.export_track)
+                args = self.export_edits.export_args(self.export_source, self.temporary, streams, self.export_track,
+                                                     crop=self.export_crop)
             except (KeyError, ValueError) as error:
                 self.complete(f"Could not read the source streams. {error}")
                 return

@@ -1033,6 +1033,7 @@ class OphanimAVPlayer(QMainWindow):
         menu = QMenu(self)
         pin = menu.addAction("Bookmark this frame…    Ctrl+B")
         self._bookmark_actions(menu.addMenu("Saved bookmarks"))
+        fill = menu.addAction("Fill playback pane")
         fit = menu.addAction("Fit video")
         fit.setEnabled(self.video_frame.edits.zoom > 1)
         # The context menu is temporary. Share the actions, keeping Settings alive.
@@ -1040,9 +1041,11 @@ class OphanimAVPlayer(QMainWindow):
         chosen = menu.exec(self.video_frame.mapToGlobal(position))
         if chosen == pin:
             self._bookmark_at(position_us)
+        elif chosen == fill:
+            self.video_frame.fill_pane()
         elif chosen == fit:
             self.fit_button.click()
-        if playing and (not chosen or chosen == fit or chosen in self.arrow_group.actions()):
+        if playing and (not chosen or chosen in (fit, fill) or chosen in self.arrow_group.actions()):
             self._resume_playback()
         menu.deleteLater()
 

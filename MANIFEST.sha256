@@ -3,7 +3,7 @@ a80d703b0a1823632fc84778909d01efb2de2286d31e37047910f87d1f3671e1  ./.github/work
 457f1ec0443854c143cac953abc1e0b5643e570caa605b0794e19ba6fed6c968  ./.gitignore
 f2eed41dd01d549604226c4748a30a2110bec5374dbcbe8f13735ec8849afe31  ./NOTICE.md
 20722526c09bf129ac6758b62d9bef87e02bce929b9b6a6a44bc82e472da73a1  ./PRIVACY-AUDIT.txt
-12263f6c675bef87fae6d6cf90c5cb795f751e89e4ce25cac79af0b14a3f2db6  ./README.md
+2dc8759b55dbf5573f0b23747b5717e978efe559fd05ee9076e218956dd20bf4  ./README.md
 96bbb0b5cb819e8ca90c2c2ab891e3547db9d255d401b5bff6cfd89f10bcbed8  ./SECURITY.md
 d25c7744245b675b6a6021fe6a1fcd123e6028af1eaa38fc0d98f445aa5996df  ./assets/icons/hicolor/1024x1024/apps/ophanimav.png
 8ae4895ecc4494ea370c1d21bf58705b118291f4b1929216cc63474f988ef2fd  ./assets/icons/hicolor/128x128/apps/ophanimav.png
@@ -46,7 +46,7 @@ bb1df73d99cd69c7c64503d8903f460098652d3befd4de3b19532ef2a65d085d  ./src/file_act
 600de82663c3fb0fc357904e97c252fc015567506ad4bcb7eaf21b63f2f6faba  ./src/hf_auth.py
 1827f0a5cf24c020b428a8117e5f1082aac017d4667e0c03492544bca3c2e105  ./src/image_fingerprint.py
 05a0f263a31545fea131125d5cce9fc7b020f7c231ef0b08e7902af2c2648ea6  ./src/ophanim_av.py
-34d06345687e9a919ef69d36bbc74080c07285e1cc8182314fd9c7500baa0a61  ./src/player.py
+2b83f59dda29a76c90ad4e3e245fcffa107e4ee54ca34b695a871a6ac309cdc1  ./src/player.py
 ccd8f9ee72aec6f8f1571ca5d77a9308d0765904b80cbac0d386ebfc270991ad  ./src/review_bookmarks.py
 3e8126175cebd3ef46926dbc3bb9d22600ef014b721ce88ba1c3b9f3f7819975  ./src/review_captions.py
 6a798669d300d3eb91bee14444f926ec2220d732a2ce24f1e67d767bbf35a25d  ./src/review_languages.py
@@ -60,8 +60,8 @@ bdbd14bb74f4f2c17b7333b0b6cbf0a144aba79f7264fe12f58cbd481eaa3132  ./src/review_v
 d2afa7c03517ec1057afd156a7f36b6f175495f1573fe903866c5af8b9821eea  ./src/speaker_review.py
 a651f89cbf76d66f264096051f98e6e783d7f91507082e80df7b1fed3cd0c8f9  ./src/speech_languages.py
 eea512fe81f5bbb7916c227258baee250435de5cc7aa8211d960e9a01c286a12  ./src/studio_inspectors.py
-58d9770ea677b608a3e79b1cc5bee0cc8ae99923f861336ec0e992d00fa5bcd5  ./src/video_editor.py
-babe2ecace9c81f992e7489bc56f98658210cac433d8626ca110d81f8e76553d  ./src/video_edits.py
+6ebc6c8836817ed8569765816e0cfb958cbe972b52bc297febd41fdd357c33cc  ./src/video_editor.py
+d512b1c7608c7ec20cc906f536b727f775cd715494c0c0fcf91bfb6b3d66b136  ./src/video_edits.py
 cf4b579083befd93aea7f9f25c5578e143b29312c3b4b06814533cbaec7b85cf  ./src/yolo_auto.py
 7e89ec3620bcc1860a6db814c0faadc71aa5c3ed4a200afd3ad77c5b13865735  ./systemd/ophanim-av-index.service
 a77aaefd370533e7942a0ca1a68e474f0a242e46dc707306ed4e4515c8fa046d  ./systemd/ophanim-av-index.timer
@@ -70,6 +70,6 @@ a77aaefd370533e7942a0ca1a68e474f0a242e46dc707306ed4e4515c8fa046d  ./systemd/opha
 cfd047d9ee5dd6ca834597bc399dd56a4e819b04ae27a86df1f6f9e116f4a464  ./tests/test_arrow_steps.py
 62197472a73a58d1461851e2ca858f224457dec5567f852001aa45e82ee72c7a  ./tests/test_catalog_edits.py
 9bb081818936efdcdb282582e8ebb2bfe0411434c461796f10372428322ce968  ./tests/test_languages.py
-dd72be3e61e3c555be0089081c1e5ffbd7d3fc39cf3f96cee9764822bed5e22a  ./tests/test_review_tools.py
+55811776823bf70920b91c24ca06ca1aed68527e7f2027a2f062a05aee66f8ab  ./tests/test_review_tools.py
 9d568a9c31e0e551c1a8111457b6ed3f8219bd7502c7c2edd8e1b7ce077dd32b  ./tests/test_themes.py
 63e2f4241a6db100d9b25b58610113e052fc5847dad778d61d2a29429d05919b  ./tests/test_timeline.py
