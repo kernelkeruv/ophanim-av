@@ -14,7 +14,7 @@ def copy_paths(paths, *, text_only=False):
 
 
 def file_menu(window, paths, *, details, retry, editor, activate, video, open_file=None, label_actions=None,
-              languages=None):
+              languages=None, analyze=None):
     menu = W.QMenu(window)
     paths = [Path(path) for path in paths]
     path = paths[0]
@@ -40,6 +40,8 @@ def file_menu(window, paths, *, details, retry, editor, activate, video, open_fi
             if not G.QDesktopServices.openUrl(C.QUrl.fromLocalFile(str(path.parent))):
                 window.statusBar().showMessage(f"Could not open folder {path.parent}")
         action("Open containing folder", open_directory, path.parent.is_dir())
+    if analyze:
+        action("Analyze timeline…" if single else "Analyze selected media…", analyze)
     if not single:
         return menu
     action("File details…", details)

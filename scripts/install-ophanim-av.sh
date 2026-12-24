@@ -81,16 +81,19 @@ fi
     'scenedetect[opencv]' \
     transformers sentencepiece accelerate \
     python-vlc PySide6 \
-    pyannote.audio sherpa-onnx==2.0.4 \
+    pyannote.audio sherpa-onnx==2.0.4 onnxruntime \
     rich tqdm pyyaml
 
 "$VENV_DIR/bin/python" -m pip freeze > "$APP_DIR/requirements.lock.txt"
 "$VENV_DIR/bin/yolo" settings analytics=False >/dev/null 2>&1 || true
 
 printf '[5/9] Writing the indexer and VLC review player...\n'
-for module in apple_media_review apple_profile_review catalog_prune catalog_schema file_actions image_fingerprint ophanim_av player review_bookmarks review_captions review_languages review_library review_speakers review_video speaker_diarization speaker_review speech_languages studio_inspectors video_editor video_edits yolo_auto; do
+for module in apple_media_review apple_profile_review catalog_prune catalog_schema file_actions image_fingerprint ophanim_av player review_bookmarks review_captions review_languages review_library review_speakers review_theme review_timeline review_video sound_events speaker_diarization speaker_review speech_languages studio_inspectors video_editor video_edits yolo_auto; do
     install -m 600 "$ROOT/src/$module.py" "$APP_DIR/$module.py"
 done
+if ! "$VENV_DIR/bin/python" "$APP_DIR/sound_events.py" --install-model; then
+    printf 'Sound model unavailable. Retry with "%s/bin/python" "%s/sound_events.py" --install-model\n' "$VENV_DIR" "$APP_DIR" >&2
+fi
 if ! "$VENV_DIR/bin/python" "$APP_DIR/speaker_diarization.py" --install-models; then
     printf 'Speaker models unavailable. Retry with "%s/bin/python" "%s/speaker_diarization.py" --install-models\n' "$VENV_DIR" "$APP_DIR" >&2
 fi

@@ -30,6 +30,29 @@ Use **Sort by** or click a column heading to order recordings. The arrow reverse
 
 Right-click a recording or press **Shift+F10** on its row. **Copy file** puts a file-manager item on the clipboard. **Copy path** copies text. **Open containing folder** opens the source directory. **File details** shows catalog information and reads the local media headers. **Retry transcript** runs speech recognition again on that file. When replacing an indexed transcript it keeps the previous files and speech records under the item's `transcript-history/` directory.
 
+### Clickable timeline
+
+Open a recording and click **Analyze timeline…**, or right-click a filename. Choose the local analyses to run. The same options are available when dropping files and folders. Speech transcription is optional. Existing detections appear automatically beneath the seek bar. The moving vertical line marks playback, and the gold flags above the bar are your own bookmarks.
+
+| Band | What to review |
+| --- | --- |
+| Yellow | Camera-compensated motion |
+| Green | A person detected in a sampled frame |
+| Blue | Other detected objects |
+| Purple | Scene change |
+| Pink | Possible crying or sobbing |
+| Orange | Loud sound or sudden rise in level |
+
+Hover for the recorded time and available score or audio level. Click to seek to the start of a detection. Paused playback stays paused. Right-click to choose among nearby timestamps. The bands cover the entire recording, independently of filters or limits on **Analysis events**. A still photo has object detections in the event list and no playback timeline.
+
+**Sound analysis** reads the first audio track locally. It uses a [YAMNet ONNX conversion](https://huggingface.co/mydubber-org/yamnet-onnx) and [Google's AudioSet class map](https://github.com/tensorflow/models/blob/master/research/audioset/yamnet/yamnet_class_map.csv) to flag possible crying when the model score reaches 0.35. Independently, 120 ms windows trigger loud-sound markers at −12 dBFS RMS, or a rise of at least 12 dB above the recent median reaching −24 dBFS. The settings, recording hash and results are stored in `sound-index.json`. Scores are model outputs. Check the original recording for missed or false detections before drawing conclusions. Person detections do not establish identity.
+
+The installer fetches and verifies the local sound model. To install it separately, run `python sound_events.py --install-model` from the installed application directory using its virtual environment. To request timeline analysis for one video, run `ophanim-index --file "/path/to/recording.mp4" --analysis objects --analysis context --analysis sounds`. Omit stages you don't need.
+
+### Themes
+
+Open **Theme** and select **Dark**, **Light**, **Red** or **Blue**. For a personal palette, use **Choose custom colour…** to pick a swatch or enter a hex value such as `#E97520` in the HTML field. **Custom dark** and **Custom light** use the same saved colour. The player remembers the last theme and colour locally. Switching themes keeps the video position, edits and subtitle track. The yellow timeline markers and video captions keep their own colours.
+
 ### Languages and subtitles
 
 Open a recording and click **Transcript → Transcribe / translate…**, or right-click a library filename. Whisper checks short speech samples locally. Select **Use German** or another suggested language, pick a language manually, or choose **Auto-detect** to check the recording again during transcription. **Mixed languages** rechecks the language in each Whisper window. Short switches within a window can be missed. Skip the sample check if you already know the language. Batch drops offer automatic detection per recording or a fixed language for the selection.
@@ -154,8 +177,8 @@ ophanim-yolo status
 
 ## Review UI and generated files
 
-The player groups indexed content into Transcript, Events and Files tabs. Status filtering separates FAILED, PROCESSING, QUEUED and COMPLETE items; event queries are capped per view to keep long recordings responsive. The Files tab shows the exact local paths for SRT/VTT captions, transcript exports, YOLO object events, motion intervals, manifests and performance metrics.
+The player groups indexed content into **Transcript**, **Analysis events** and **Files** tabs. Filter the library by processing status or search for event labels, bookmark notes and tracks. The event list limits machine-generated results per view to keep long recordings responsive. The Files tab shows the exact local paths for SRT/VTT captions, translations, transcript exports, YOLO object events, motion intervals, manifests and performance metrics.
 
-`Open in VLC` launches the current source or finished AI preview with `transcript.srt` attached when available. Background indexing can finish while the player remains open. Finished previews are not swapped into active playback unless the user clicks `Load finished AI preview` or enables `Switch when preview finishes`.
+**Open in VLC** launches the current source or finished AI preview. With CC enabled, it passes the selected subtitle file when one exists. For bilingual playback VLC receives the translation. Background indexing can finish while the player remains open. To load a finished preview, click **Load finished AI preview** in **Files**, or enable both **Show annotated preview** and **Switch when preview finishes**.
 
 For local throughput, start with `YOLO_STRIDE=10`, leave word-level transcript links off for very long recordings, and use the generated `performance-metrics.json` to identify whether Whisper, motion analysis or YOLO is the actual bottleneck before changing model size or image resolution.

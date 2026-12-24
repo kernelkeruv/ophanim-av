@@ -1437,10 +1437,49 @@ def index_video_context(conn, source, derived):
             add_events(conn, media_id, events)
             write_review_intervals(conn, media_id, duration_from_probe(probe), stage / "review-intervals.json")
             conn.execute(
-                "UPDATE media SET status='reviewed', media_type='video', error=NULL, indexed_at=? WHERE id=?",
+                """UPDATE media SET status=CASE WHEN status IN ('complete', 'transcribed') THEN status ELSE 'reviewed' END,
+                   media_type='video', error=NULL, indexed_at=? WHERE id=?""",
                 (now_iso(), media_id),
             )
             register_copy(conn, source, before, digest, media_id, existing["source_path"] if existing else str(source))
+            for artifact in stage.iterdir():
+                os.replace(artifact, work / artifact.name)
+
+
+def index_sounds(conn, source, derived):
+    """Store separate sound leads without replacing transcript or visual detections."""
+    from sound_events import detect
+
+    before = source.stat()
+    digest = sha256_file(source)
+    check_source(source, before)
+    previous = conn.execute(
+        "SELECT * FROM media WHERE sha256=? ORDER BY (source_path=?) DESC, id LIMIT 1",
+        (digest, str(source)),
+    ).fetchone()
+    probe = ffprobe(source)
+    if not any(stream.get("codec_type") == "audio" for stream in probe.get("streams", [])):
+        return
+    work = Path(previous["work_dir"]) if previous else derived / "items" / digest[:2] / digest
+    work.mkdir(parents=True, exist_ok=True, mode=0o700)
+    events, settings = detect(source)
+    check_source(source, before)
+    with tempfile.TemporaryDirectory(prefix=".sounds-", dir=work) as temporary:
+        stage = Path(temporary)
+        json_dump(stage / "sound-index.json", {
+            "source_path": str(source), "sha256": digest, "size_bytes": before.st_size,
+            "mtime_ns": before.st_mtime_ns, "indexed_at": now_iso(), "detector": settings,
+            "events": events,
+        })
+        with conn:
+            media_id = previous["id"] if previous else upsert_media(conn, source, digest, probe, work, commit=False)
+            conn.execute("DELETE FROM events WHERE media_id=? AND kind IN ('cry','loud')", (media_id,))
+            add_events(conn, media_id, events)
+            write_review_intervals(conn, media_id, duration_from_probe(probe), stage / "review-intervals.json")
+            conn.execute("""UPDATE media SET indexed_at=?,
+                         status=CASE WHEN status='processing' THEN 'reviewed' ELSE status END WHERE id=?""",
+                         (now_iso(), media_id))
+            register_copy(conn, source, before, digest, media_id, previous["source_path"] if previous else str(source))
             for artifact in stage.iterdir():
                 os.replace(artifact, work / artifact.name)
 
@@ -1488,8 +1527,11 @@ def process_drop(conn, inputs, derived, args):
             speech = "speech" in analyses and ext in MEDIA_EXTENSIONS
             objects = "objects" in analyses and ext in VIDEO_EXTENSIONS | IMAGE_EXTENSIONS
             context = "context" in analyses and ext in VIDEO_EXTENSIONS
-            if speech and ext in VIDEO_EXTENSIONS:
-                speech = any(s.get("codec_type") == "audio" for s in ffprobe(path).get("streams", []))
+            sounds = "sounds" in analyses and ext in MEDIA_EXTENSIONS
+            if (speech or sounds) and ext in VIDEO_EXTENSIONS:
+                if not any(s.get("codec_type") == "audio" for s in ffprobe(path).get("streams", [])):
+                    speech = sounds = False
+                    print(f"[{number}/{len(paths)}] Skipped sound analysis · no audio track", flush=True)
             failures = []
             if speech:
                 try:
@@ -1507,9 +1549,14 @@ def process_drop(conn, inputs, derived, args):
                     index_video_context(conn, path, derived)
                 except Exception as error:
                     failures.append(f"context: {error}")
+            if sounds:
+                try:
+                    index_sounds(conn, path, derived)
+                except Exception as error:
+                    failures.append(f"sounds: {error}")
             if failures:
                 raise RuntimeError(", ".join(failures))
-            analyzed += bool(speech or objects or context)
+            analyzed += bool(speech or objects or context or sounds)
         except Exception as error:
             errors.append(f"{path.name}: {error}")
     for error in errors:
@@ -1526,7 +1573,7 @@ def parse_args() -> argparse.Namespace:
     inputs.add_argument("--dropped-files", action="store_true", help="Read a JSON list of dropped paths from stdin")
     parser.add_argument("--task", choices=("catalog", "speech", "objects", "both", "context", "review"))
     parser.add_argument(
-        "--analysis", action="append", choices=("speech", "objects", "context"),
+        "--analysis", action="append", choices=("speech", "objects", "context", "sounds"),
         help="Run one local analysis stage; repeat for multiple stages",
     )
     inputs.add_argument("--file", type=Path, help="Index speech for just this file on CPU, or reuse a matching transcript")

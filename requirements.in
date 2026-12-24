@@ -9,6 +9,7 @@ python-vlc
 PySide6
 pyannote.audio
 sherpa-onnx==2.0.4
+onnxruntime
 rich
 tqdm
 pyyaml

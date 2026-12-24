@@ -14,10 +14,11 @@ import sys
 from bisect import bisect_right
 from pathlib import Path
 from shutil import which
+from string import Template
 
 import vlc
 from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QDate, QItemSelection, QSettings, QSignalBlocker, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices, QPainter, QPixmap, QIcon, QFont, QPalette, QColor, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QDesktopServices, QPainter, QPixmap, QIcon, QFont, QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView, QCheckBox, QCompleter, QDateEdit, QDialog, QDialogButtonBox, QFormLayout,
@@ -44,8 +45,10 @@ from PySide6.QtWidgets import (
 
 from catalog_schema import IMAGE_EXTENSIONS, LIBRARY_EXTENSIONS, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS, init_db, init_review
 from file_actions import copy_paths, file_menu
-from review_bookmarks import (GOLD, BookmarkDialog, BookmarkTimeline, delete_bookmark,
+from review_bookmarks import (BookmarkDialog, BookmarkTimeline, delete_bookmark,
                               load_bookmarks, save_bookmark, source_key)
+from review_theme import ThemeMenu
+from review_timeline import DetectionBands, LANES, lane_for
 from review_video import ReviewVideo
 from review_captions import CaptionControls
 from review_languages import LanguageDialog, LanguageOptions, index_launcher
@@ -53,7 +56,7 @@ from speech_languages import language_metadata
 from review_speakers import confirm_speakers
 from speaker_review import load_review
 from video_editor import VideoCanvas, VideoEditor
-from review_library import (GROUPS, HEADERS, CatalogReader, LibraryModel, add_label,
+from review_library import (GROUPS, HEADERS, STATUS_NAMES, CatalogReader, LibraryModel, add_label,
                             in_folder, saved_labels, sort_recordings)
 from studio_inspectors import INSPECTIONS, add_inspection_arguments, add_inspection_menu, run_requested_inspection, show_inspection
 
@@ -67,9 +70,10 @@ class PanelHandle(QSplitterHandle):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             y = self.height() // 2
-            painter.fillRect(0, y, self.width(), 1, QColor("#394d5c"))
+            colours = self.window().theme
+            painter.fillRect(0, y, self.width(), 1, QColor(colours["line"]))
             painter.fillRect(self.width() // 2 - 32, y - 2, 64, 5,
-                             QColor("#85d7de" if self.underMouse() else "#6e899e"))
+                             QColor(colours["link" if self.underMouse() else "muted"]))
 
     def mouseDoubleClickEvent(self, event):
         self.splitter().setSizes([520, 285])
@@ -175,6 +179,9 @@ OUTPUT_FILES = (
     ("Object and motion preview", "annotated-preview.mp4"),
     ("Object events", "object-events.json"),
     ("Motion intervals", "motion-intervals.json"),
+    ("Sound detections", "sound-index.json"),
+    ("Image and video detection summary", "object-index.json"),
+    ("Motion and scene summary", "av-context-index.json"),
     ("Scene analysis", "scenes.json"),
     ("Review intervals", "review-intervals.json"),
     ("Performance metrics", "performance-metrics.json"),
@@ -200,6 +207,11 @@ class EventModel(QAbstractListModel):
         self.visible = []
         self.error = ""
         self.kind = "all"
+        self.swatches = {}
+        for name, (_, colour) in LANES.items():
+            swatch = QPixmap(12, 12)
+            swatch.fill(QColor(colour))
+            self.swatches[name] = QIcon(swatch)
 
     def set_events(self, rows, error=""):
         self.rows = rows
@@ -232,10 +244,12 @@ class EventModel(QAbstractListModel):
             if role == Qt.DisplayRole:
                 return f"⚑  {mark.summary}"
             if role == Qt.ForegroundRole:
-                return QColor(GOLD)
+                return QColor(self.parent().theme["warning"])
             if role == Qt.ToolTipRole:
                 return mark.tooltip
             return None
+        if role == Qt.DecorationRole:
+            return self.swatches.get(lane_for(row["kind"], row["label"]))
         if role == Qt.ToolTipRole:
             return row["metadata_json"]
         if role != Qt.DisplayRole:
@@ -291,6 +305,7 @@ class OphanimAVPlayer(QMainWindow):
         self.current_path: Path | None = None
         self.current_work_dir: Path | None = None
         self.current_status = ""
+        self.current_indexed_at = None
         self.current_error = ""
         self.bookmark_key = None
         self.bookmarks = []
@@ -327,7 +342,10 @@ class OphanimAVPlayer(QMainWindow):
         available = QApplication.primaryScreen().availableGeometry()
         self.resize(min(1460, available.width()), min(870, available.height() - 35))
         self._build_ui()
-        self._apply_theme()
+        font = QFont("Inter")
+        font.setPointSizeF(10)
+        self.setFont(font)
+        self.appearance = ThemeMenu(self, self.settings, self._theme_changed)
         self._bind_shortcuts()
         self.search_timer = QTimer(self, singleShot=True, interval=85)
         self.search_timer.timeout.connect(self._filter_media)
@@ -420,8 +438,7 @@ class OphanimAVPlayer(QMainWindow):
         filter_row = QHBoxLayout()
         filter_row.addWidget(self.media_search, 1)
         self.status_filter = QComboBox()
-        self.status_filter.addItems(["All statuses", "Failed", "Incomplete", "Queued", "Complete", "New",
-                                     "Library only", "Transcribed", "Vision analyzed", "AV reviewed"])
+        self.status_filter.addItems(["All statuses", *STATUS_NAMES.values(), "Library only"])
         self.status_filter.currentIndexChanged.connect(self._filter_media)
         filter_row.addWidget(self.status_filter)
         left_layout.addLayout(filter_row)
@@ -541,6 +558,10 @@ class OphanimAVPlayer(QMainWindow):
         self.playback_label.hide()
         center_layout.addWidget(self.playback_label)
         action_row = player_header
+        self.analyze_button = QPushButton("Analyze timeline…")
+        self.analyze_button.setToolTip("Mark motion, people, other objects, scene changes, possible crying and loud sounds")
+        self.analyze_button.clicked.connect(lambda: self._drop_options([self.current_path], timeline=True))
+        action_row.addWidget(self.analyze_button)
         self.open_source_button = QPushButton("Source folder")
         self.open_source_button.clicked.connect(self._open_source_directory)
         action_row.addWidget(self.open_source_button)
@@ -577,7 +598,6 @@ class OphanimAVPlayer(QMainWindow):
         self.stage_caption.setTextFormat(Qt.PlainText)
         self.stage_caption.setWordWrap(True)
         self.stage_caption.setAlignment(Qt.AlignCenter)
-        self.stage_caption.setAlignment(Qt.AlignCenter)
         idle_layout.addWidget(self.stage_icon)
         idle_layout.addWidget(self.stage_caption)
         self.stage.addWidget(idle)
@@ -612,7 +632,14 @@ class OphanimAVPlayer(QMainWindow):
         self.position.edit.connect(self._edit_bookmark)
         self.position.sliderPressed.connect(self._slider_pressed)
         self.position.sliderReleased.connect(self._slider_released)
-        panel_layout.addWidget(self.position)
+        timeline = QVBoxLayout()
+        timeline.setSpacing(0)
+        timeline.addWidget(self.position)
+        self.bands = DetectionBands(self.position)
+        self.bands.jump.connect(self._jump_detection)
+        self.bands.failed.connect(lambda error: self.statusBar().showMessage(f"Timeline unavailable · {error}", 8000))
+        timeline.addWidget(self.bands)
+        panel_layout.addLayout(timeline)
         self.pin_button = QToolButton()
         self.pin_button.setObjectName("frameBookmark")
         self.pin_button.setText("⚑  Bookmark")
@@ -722,7 +749,7 @@ class OphanimAVPlayer(QMainWindow):
         event_header = QHBoxLayout()
         event_header.addWidget(QLabel("Event type"))
         self.event_filter = QComboBox()
-        self.event_filter.addItems(["all", "bookmark", "object", "motion", "speech", "scene"])
+        self.event_filter.addItems(["all", "bookmark", *LANES, "speech"])
 
         event_header.addWidget(self.event_filter)
         self.event_search = QLineEdit()
@@ -778,78 +805,15 @@ class OphanimAVPlayer(QMainWindow):
 
         splitter.setSizes([645, 785])
 
-    def _apply_theme(self) -> None:
-        font = QFont("Inter")
-        font.setPointSizeF(10)
-        self.setFont(font)
-        palette = self.palette()
-        for role, color in ((QPalette.Window, "#101922"), (QPalette.WindowText, "#e8f0f6"),
-                            (QPalette.Base, "#101922"), (QPalette.AlternateBase, "#15212c"),
-                            (QPalette.Text, "#e0eaf2"), (QPalette.Button, "#223343"),
-                            (QPalette.ButtonText, "#dfeaf2"), (QPalette.Highlight, "#235875"),
-                            (QPalette.HighlightedText, "#ffffff"), (QPalette.PlaceholderText, "#a1b1c1")):
-            palette.setColor(role, QColor(color))
-        self.setPalette(palette)
-        self.setStyleSheet("""
-            QMainWindow, QMenuBar, QStatusBar { background: #0b1219; color: #bccbd8; }
-            QDialog, QMenu { background: #141f29; color: #e0eaf2; }
-            QMenu::item:selected { background: #235875; }
-            QMenu::item:disabled { color: #8999a8; }
-            QLabel, QCheckBox { color: #d4e1ec; }
-            QPlainTextEdit { color: #e0eaf2; background: #101922; border: 1px solid #394d5c; }
-            QWidget#libraryPane, QWidget#playerPane {
-                background: #141f29; border: 1px solid #30414f; border-radius: 10px;
-            }
-            QLabel#dropHint { border: 1px dashed #527080; border-radius: 5px; color: #bfd5dd; padding: 5px; }
-            QLabel#dropHint[hover="true"] { background: #24414b; border-color: #85d7de; }
-            QLabel#paneTitle { font-size: 20px; font-weight: 650; color: #f2f7fa; }
-            QLabel#summary, QLabel#stageCaption { color: #afc1cf; }
-            QWidget#stageIdle, QStackedWidget#stage {
-                background: #090f16; border-radius: 7px;
-            }
-            QTableView, QListView, QTextBrowser {
-                background: #101922; alternate-background-color: #14202b;
-                color: #e0eaf2; border: 1px solid #30414f; border-radius: 4px;
-                selection-background-color: #235875; selection-color: white;
-            }
-            QHeaderView::section {
-                background: #1c2b37; color: #bfceda; border: none;
-                border-bottom: 1px solid #344959; padding: 5px;
-            }
-            QLineEdit, QComboBox, QDateEdit {
-                color: #eff5fa; background: #0f1821; border: 1px solid #394d5c;
-                border-radius: 5px; padding: 4px;
-            }
-            QComboBox QLineEdit { border: none; padding: 0; }
-            QLineEdit#librarySearch { padding: 7px; }
-            QPushButton { background: #223343; color: #e5eff6; border: 1px solid #405363;
-                border-radius: 5px; padding: 5px 10px; }
-            QPushButton:hover { background: #2d4354; }
-            QPushButton:pressed { background: #182733; }
-            QPushButton#captions:checked { color: #0b2730; background: #85d7de; font-weight: 700; }
-            QToolButton#captionChoice { color: #d4e1ec; border: 1px solid #405363; background: #223343;
-                padding: 5px 16px 5px 8px; border-radius: 5px; }
-            QToolButton#captionChoice:disabled { color: #8999a8; }
-            QToolButton#frameBookmark { background: #332c1b; color: #ffd05a;
-                border: 1px solid #826733; border-radius: 5px; padding: 5px 20px 5px 9px; }
-            QToolButton#frameBookmark:hover { background: #493a1d; }
-            QToolButton#frameBookmark:disabled { background: #1b2731; color: #8999a8; border-color: #344654; }
-            QPushButton#retryTranscript:enabled { background: #287649; border-color: #409761; color: white; }
-            QPushButton#retryTranscript:hover:enabled { background: #308854; }
-            QPushButton#playSelected:enabled { background: #85d7de; color: #0b2730;
-                border-color: #85d7de; font-weight: 650; }
-            QPushButton:disabled { background: #1b2731; color: #8999a8; border-color: #2d3b47; }
-            QPushButton:focus, QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QTableView:focus {
-                border: 1px solid #76cbd6; }
-            QTabWidget::pane { border: 1px solid #344654; background: #131f29; }
-            QTabBar::tab { padding: 6px 12px; color: #b1c2cf; background: #192630; }
-            QTabBar::tab:selected { color: #f0f7fa; border-bottom: 2px solid #85d7de; }
-            QSlider::groove:horizontal { height: 4px; background: #364b5a; border-radius: 2px; }
-            QSlider::sub-page:horizontal { background: #79c7d2; }
-            QSlider::handle:horizontal { width: 12px; margin: -4px 0; border-radius: 6px; background: #ceedf0; }
-            QSplitter::handle { background: #0b1219; }
-            QCheckBox { spacing: 5px; }
-        """)
+    def _theme_changed(self, colours):
+        self.theme = colours
+        scrollbar = self.transcript_view.verticalScrollBar()
+        position = scrollbar.value()
+        self._render_page(self.transcript_page)
+        scrollbar.setValue(position)
+        self.event_list.viewport().update()
+        if 2 in self.loaded_tabs:
+            self._load_outputs()
 
     def _bind_shortcuts(self) -> None:
         QShortcut(QKeySequence("F11"), self, activated=self._toggle_fullscreen)
@@ -966,6 +930,8 @@ class OphanimAVPlayer(QMainWindow):
     def _set_review_source(self, *, video=False, audio=False):
         self.speaker_key = None
         self.position.set_duration(0)
+        self.position.setValue(0)
+        self.bands.load(self.db_path, self.current_media_id if audio else None)
         if audio:
             try:
                 self.speaker_key = source_key(self.current_path)
@@ -1089,6 +1055,17 @@ class OphanimAVPlayer(QMainWindow):
             dialog.deleteLater()
             self._reload_bookmarks(refresh=True)
 
+    def _jump_detection(self, detection):
+        if not self.current_path or self.stage.currentWidget() is self.photo_view:
+            return
+        # Qt includes the prior frame at an exact millisecond boundary.
+        target = detection.start + int(self.player is self.video_transport)
+        self.player.set_time(min(target, max(0, self.position.duration_ms - 1)))
+        self.last_tick = None
+        self._tick()
+        self._reveal_controls()
+        self.statusBar().showMessage(detection.summary, 6000)
+
     def _jump_bookmark(self, mark):
         if self.bookmark_key and mark in self.bookmarks:
             self.player.pause()
@@ -1160,8 +1137,9 @@ class OphanimAVPlayer(QMainWindow):
                 self.intake_status.setText(f"Could not read older intake entries: {warning}")
             self._set_import_controls(self.import_worker is None)
             if self.current_media_id is not None:
-                updated = self.conn.execute("SELECT status FROM media WHERE id=?", (self.current_media_id,)).fetchone()
-                if updated and updated[0] != self.current_status:
+                updated = self.conn.execute("SELECT status, indexed_at FROM media WHERE id=?",
+                                            (self.current_media_id,)).fetchone()
+                if updated and tuple(updated) != (self.current_status, self.current_indexed_at):
                     self.refresh_open_after_job = True
             if self.refresh_open_after_job and self.catalog_reader is None and not self.reload_pending:
                 self.refresh_open_after_job = False
@@ -1172,10 +1150,13 @@ class OphanimAVPlayer(QMainWindow):
                         self.current_media_id = record.media_id
                         self.current_work_dir = Path(row["work_dir"])
                         self.current_status, self.current_error = row["status"], row["error"] or ""
+                        self.current_indexed_at = row["indexed_at"]
                         self._reset_details()
                         if self.current_path.suffix.lower() in IMAGE_EXTENSIONS:
                             self._show_photo(self.current_path)
                         else:
+                            self.bands.load(self.db_path, self.current_media_id)
+                            self._read_intervals()
                             preferred = None
                             if self.pending_subtitles and self.pending_subtitles[0] == self.current_path:
                                 preferred = self.pending_subtitles[1]
@@ -1312,6 +1293,7 @@ class OphanimAVPlayer(QMainWindow):
                          retry=(lambda: self._index_file(path, retry=True)) if can_retry else None,
                          activate=lambda: self._activate_video(row), video=row.kind == "Video",
                          label_actions=lambda submenu: self._label_actions(submenu, records),
+                         analyze=lambda: self._drop_options([Path(r.path) for r in records], timeline=True),
                          open_file=lambda: self._open_record(row))
         try:
             menu.exec(position)
@@ -1430,6 +1412,7 @@ class OphanimAVPlayer(QMainWindow):
         self.index_selected.setEnabled(single and self.speech_job is None and self.selected_recording_path.suffix.lower() in MEDIA_EXTENSIONS)
         self.language_action.setEnabled(self.index_selected.isEnabled())
         self.language_button.setEnabled(self.speech_job is None and bool(self.speaker_key))
+        self.analyze_button.setEnabled(self.current_path is not None and self.speech_job is None)
         self.full_button.setEnabled(self.current_path is not None)
         self.external_vlc_button.setEnabled(self.current_path is not None)
         self.copy_caption_button.setEnabled(bool(self.current_work_dir and (self.current_work_dir / "transcript.srt").is_file()))
@@ -1545,7 +1528,7 @@ class OphanimAVPlayer(QMainWindow):
             QTimer.singleShot(0, lambda: self._drop_options(paths))
         return True
 
-    def _drop_options(self, paths):
+    def _drop_options(self, paths, *, timeline=False):
         if self.speech_job is not None:
             self.statusBar().showMessage("An analysis job is running. Drop again after it finishes.", 8000)
             return
@@ -1555,7 +1538,7 @@ class OphanimAVPlayer(QMainWindow):
             QMessageBox.information(self, "No supported media", "Drop a local image, audio file, video or folder.")
             return
         dialog = QDialog(self)
-        dialog.setWindowTitle("Add or analyze media")
+        dialog.setWindowTitle("Analyze timeline" if timeline else "Add or analyze media")
         layout = QVBoxLayout(dialog)
         summary = QLabel(f"{len(files)} file(s) · {len(folders)} folder(s)")
         if len(paths) == 1:
@@ -1563,15 +1546,23 @@ class OphanimAVPlayer(QMainWindow):
             summary.setText(paths[0].name or str(paths[0]))
         summary.setWordWrap(True)
         layout.addWidget(summary)
-        layout.addWidget(QLabel("Catalog supported files" + (" in these folders and subfolders." if folders else ".")))
+        if timeline:
+            layout.addWidget(QLabel("Choose what to detect. Select a coloured mark to seek to that time."))
+        else:
+            layout.addWidget(QLabel("Catalog supported files" + (" in these folders and subfolders." if folders else ".")))
         if len(files) + len(folders) < len(paths):
             layout.addWidget(QLabel(f"Unavailable or unsupported items skipped: {len(paths) - len(files) - len(folders)}"))
         speech = QCheckBox("Transcribe speech in audio and video")
-        objects = QCheckBox("Detect objects in photos and video frames")
+        objects = QCheckBox("Detect people and other objects in photos and video frames")
         context = QCheckBox("Analyze video scene changes and camera-compensated motion")
+        sounds = QCheckBox("Mark loud sounds and possible crying in audio and video")
+        sounds.setToolTip("Checks the first audio track locally. Listen to verify each suggestion.")
         speech.setEnabled(bool(folders) or any(p.suffix.lower() in MEDIA_EXTENSIONS for p in files))
         objects.setEnabled(bool(folders) or any(p.suffix.lower() in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS for p in files))
         context.setEnabled(bool(folders) or any(p.suffix.lower() in VIDEO_EXTENSIONS for p in files))
+        sounds.setEnabled(speech.isEnabled())
+        for option in (objects, context, sounds):
+            option.setChecked(timeline and option.isEnabled())
         layout.addWidget(speech)
         languages = LanguageOptions(dialog)
         languages.hide()
@@ -1581,12 +1572,14 @@ class OphanimAVPlayer(QMainWindow):
         layout.addWidget(language_note)
         layout.addWidget(objects)
         layout.addWidget(context)
+        layout.addWidget(sounds)
         layout.addWidget(QLabel("Selected analysis runs locally. Object detection and motion analysis run on CPU."))
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         accept = buttons.button(QDialogButtonBox.Ok)
         single_speech = len(files) == 1 and not folders
         def caption():
-            prompt = single_speech and speech.isChecked() and not objects.isChecked() and not context.isChecked()
+            detections = any(box.isChecked() for box in (objects, context, sounds))
+            prompt = single_speech and speech.isChecked() and not detections
             languages.setVisible(speech.isChecked() and not prompt)
             if prompt:
                 accept.setText("Choose language…")
@@ -1594,10 +1587,10 @@ class OphanimAVPlayer(QMainWindow):
                 language_note.setText("Whisper will check the spoken language before you start.")
                 language_note.show()
                 return
-            accept.setText("Add and analyze" if speech.isChecked() or objects.isChecked() or context.isChecked() else "Add to library")
+            accept.setText("Analyze" if timeline else "Add and analyze" if speech.isChecked() or detections else "Add to library")
             code = languages.source.currentData()
             error = languages.validate(None if code == "auto" else code, False) if speech.isChecked() else ""
-            accept.setEnabled(not error)
+            accept.setEnabled(not error and (not timeline or speech.isChecked() or detections))
             language_note.setVisible(speech.isChecked())
             language_note.setText(error or ("Auto-detect checks each new recording separately." if code == "auto"
                                              else "This choice re-transcribes each selected recording and keeps previous versions."))
@@ -1606,6 +1599,7 @@ class OphanimAVPlayer(QMainWindow):
         speech.toggled.connect(caption)
         objects.toggled.connect(caption)
         context.toggled.connect(caption)
+        sounds.toggled.connect(caption)
         caption()
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
@@ -1613,6 +1607,7 @@ class OphanimAVPlayer(QMainWindow):
         if dialog.exec() == QDialog.Accepted:
             analyses = [name for name, enabled in (
                 ("speech", speech.isChecked()), ("objects", objects.isChecked()), ("context", context.isChecked()),
+                ("sounds", sounds.isChecked()),
             ) if enabled]
             if single_speech and analyses == ["speech"]:
                 self._language_dialog(files[0])
@@ -1622,7 +1617,7 @@ class OphanimAVPlayer(QMainWindow):
                 arguments.extend(languages.arguments())
             for analysis in analyses:
                 arguments.extend(("--analysis", analysis))
-            self._start_index_job(arguments, "Processing dropped media", files + folders)
+            self._start_index_job(arguments, "Analyzing timeline" if timeline else "Processing dropped media", files + folders)
 
     def _choose_index_file(self):
         extensions = " ".join("*" + ext for ext in sorted(MEDIA_EXTENSIONS))
@@ -1836,6 +1831,7 @@ class OphanimAVPlayer(QMainWindow):
         self.current_path = source_path
         self.current_work_dir = work_dir
         self.current_status = str(row["status"])
+        self.current_indexed_at = row["indexed_at"]
         self.current_error = str(row["error"] or "")
 
         if source_path.suffix.lower() in IMAGE_EXTENSIONS:
@@ -1860,7 +1856,11 @@ class OphanimAVPlayer(QMainWindow):
         if changed or self.speaker_key != previous_key:
             self._reset_details()
             self._load_detail_tab(self.details.currentIndex())
-        review_path = work_dir / "review-intervals.json"
+        self._read_intervals()
+        self.setWindowTitle(f"OphanimAV · {source_path.name}")
+
+    def _read_intervals(self):
+        review_path = self.current_work_dir / "review-intervals.json"
         try:
             self.review_intervals = (
                 json.loads(review_path.read_text(encoding="utf-8"))
@@ -1868,7 +1868,6 @@ class OphanimAVPlayer(QMainWindow):
             )
         except Exception:
             self.review_intervals = []
-        self.setWindowTitle(f"OphanimAV · {source_path.name}")
 
     def _show_photo(self, path):
         self.timer.stop()
@@ -1952,7 +1951,9 @@ class OphanimAVPlayer(QMainWindow):
             kind = self.event_filter.currentText()
             query = self.event_search.text().strip().lower()
             clauses, parameters = ["media_id=?"], [self.current_media_id]
-            if kind != "all":
+            if kind == "person":
+                clauses.append("(kind='person' OR (kind='object' AND lower(trim(label))='person'))")
+            elif kind != "all":
                 clauses.append("kind=?")
                 parameters.append(kind)
             if query:
@@ -2049,17 +2050,17 @@ class OphanimAVPlayer(QMainWindow):
             """, (self.current_media_id, segments[0]["start"], segments[-1]["start"])):
                 words_by_segment.setdefault(word["segment_start"], []).append(word)
 
-        style = """
+        style = Template("""
         <style>
           body { font-family: sans-serif; font-size: 10.5pt; }
           .segment { margin-bottom: 10px; line-height: 1.55; }
           .time { font-family: monospace; font-weight: bold; }
-          .meta { color: #8f9aa8; font-size: 9pt; }
-          a.word { color: #d8dee9; text-decoration: none; padding: 1px 2px; }
-          a.word:hover { background: #3b4252; text-decoration: underline; }
-          a.time { color: #88c0d0; text-decoration: none; }
+          .meta { color: $muted; font-size: 9pt; }
+          a.word { color: $text; text-decoration: none; padding: 1px 2px; }
+          a.word:hover { background: $hover; text-decoration: underline; }
+          a.time { color: $link; text-decoration: none; }
         </style>
-        """
+        """).substitute(self.theme)
         blocks = [style]
         for segment in segments:
             start = float(segment["start"])
@@ -2182,7 +2183,7 @@ class OphanimAVPlayer(QMainWindow):
     def _slider_released(self) -> None:
         length = max(0, self.player.get_length())
         if length:
-            self.player.set_time(int(length * self.position.value() / 1000.0))
+            self.player.set_time(round(length * self.position.value() / self.position.maximum()))
         self.seeking = False
         self._tick()
 
@@ -2212,7 +2213,7 @@ class OphanimAVPlayer(QMainWindow):
         length = length_ms / 1000.0
         self.time_label.setText(f"{format_time(current)} / {format_time(length)}")
         if length_ms and not self.seeking:
-            self.position.setValue(int(current_ms * 1000 / length_ms))
+            self.position.setValue(round(current_ms * self.position.maximum() / length_ms))
         if self.auto_skip.isChecked() and self.player.is_playing() and self.review_intervals:
             self._auto_skip(current)
         if self.has_sql_words:
@@ -2295,7 +2296,7 @@ class OphanimAVPlayer(QMainWindow):
             item.setData(OUTPUT_PATH_ROLE, str(path))
             item.setToolTip(str(path))
             if not path.is_file():
-                item.setForeground(Qt.GlobalColor.gray)
+                item.setForeground(QColor(self.theme["disabled"]))
             self.output_list.addItem(item)
         self.output_list.setUpdatesEnabled(True)
         subtitle = work_dir / "transcript.srt"
@@ -2367,6 +2368,7 @@ class OphanimAVPlayer(QMainWindow):
         self.search_timer.stop()
         self.timer.stop()
         self.refresh_timer.stop()
+        self.bands.shutdown()
         self.editor.shutdown()
         self.video_transport.detach()
         self.audio_player.stop()

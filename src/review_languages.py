@@ -100,7 +100,7 @@ class LanguageDialog(QDialog):
         title.setText(path.name)
         layout.addWidget(title)
         self.result = QLabel("Whisper is checking speech samples locally…")
-        self.result.setStyleSheet("color: #85d7de; font-weight: 600")
+        self.result.setObjectName("accentTitle")
         self.result.setWordWrap(True)
         layout.addWidget(self.result)
         self.suggestion = QPushButton()
@@ -202,7 +202,9 @@ class LanguageDialog(QDialog):
         if target:
             info.append("A separate timed subtitle track will appear under CC.")
         self.hint.setText(error or " ".join(info) or "Whisper will create timed subtitles locally.")
-        self.hint.setStyleSheet("color: #ffd05a" if error else "")
+        self.hint.setProperty("warning", bool(error))
+        self.hint.style().unpolish(self.hint)
+        self.hint.style().polish(self.hint)
 
     def arguments(self):
         args = self.options.arguments()

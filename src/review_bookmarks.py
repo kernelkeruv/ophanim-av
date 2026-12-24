@@ -111,7 +111,7 @@ class BookmarkDialog(QDialog):
         target.setText(path.name)
         form.addRow("Recording", target)
         stamp = QLabel(timestamp(position_us))
-        stamp.setStyleSheet(f"color: {GOLD}; font-weight: bold")
+        stamp.setObjectName("bookmarkStamp")
         form.addRow("Time", stamp)
         self.title = QComboBox()
         self.title.setEditable(True)
@@ -155,12 +155,13 @@ class BookmarkTimeline(QSlider):
     """Keep the upper part of the slider for flags and the handle free for dragging."""
     jump = Signal(object)
     edit = Signal(object)
+    durationChanged = Signal()
 
     def __init__(self, parent):
         super().__init__(Qt.Horizontal, parent)
         self.bookmarks = []
         self.duration_ms = 0
-        self.setRange(0, 1000)
+        self.setRange(0, 1)
         self.setMinimumHeight(32)
         self.setAccessibleName("Playback timeline")
         self.setMouseTracking(True)
@@ -173,18 +174,26 @@ class BookmarkTimeline(QSlider):
     def set_duration(self, ms):
         if self.duration_ms != ms:
             self.duration_ms = ms
+            self.setMaximum(max(1, min(ms, 2_147_483_647)))
+            self.setSingleStep(1000)
+            self.setPageStep(5000)
+            self.durationChanged.emit()
             self.update()
 
-    def _pins(self):
-        if not self.duration_ms or not self.bookmarks:
-            return
+    def limits(self):
+        """Use the active Qt style's actual seekable range for pins and analysis bands."""
         opt = QStyleOptionSlider()
         self.initStyleOption(opt)
         def center(value):
             opt.sliderPosition = value
             rect = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
             return rect.center().x()
-        start, end = center(self.minimum()), center(self.maximum())
+        return center(self.minimum()), center(self.maximum())
+
+    def _pins(self):
+        if not self.duration_ms or not self.bookmarks:
+            return
+        start, end = self.limits()
         for mark in self.bookmarks:
             fraction = min(1, mark.position_us / (self.duration_ms * 1000))
             yield mark, round(start + fraction * (end - start))

@@ -20,6 +20,10 @@ TRIBUNAL = re.compile(r"(?<![A-Za-z0-9])(HRTO|LTB)(?![A-Za-z0-9])", re.I)
 HEADERS = ("Date", "Recording", "Type", "Size", "Format", "Duration", "Case / collection", "Folder", "Analysis")
 SORT_FIELDS = ("day", "name", "kind", "size_bytes", "file_format", "duration", "labels", "folder", "status")
 GROUPS = ("None", "Type", "Format", "Size", "Folder", "Date", "Analysis")
+STATUS_NAMES = {
+    "processing": "Incomplete", "complete": "Complete", "failed": "Failed", "queued": "Queued", "new": "New",
+    "transcribed": "Transcribed", "detected": "Vision analyzed", "reviewed": "AV reviewed",
+}
 
 
 def saved_labels(conn):
@@ -126,10 +130,7 @@ def load_recordings(conn, registry_path):
             registry_error = str(error)
     for row in conn.execute("SELECT source_path, id, mtime_ns, status, duration, error, media_type, size_bytes FROM media"):
         kinds[row[0]], sizes[row[0]] = row[6], row[7]
-        status = {
-            "processing": "Incomplete", "complete": "Complete", "failed": "Failed",
-            "transcribed": "Transcribed", "detected": "Vision analyzed", "reviewed": "AV reviewed",
-        }.get(row[3], row[3])
+        status = STATUS_NAMES.get(row[3], row[3])
         sources[row[0]] = row[1], row[2], status, row[4] or 0, row[5] or ""
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name='media_aliases'").fetchone():
         for path, media_id, stamp, status, duration, error, kind, size in conn.execute("""
@@ -138,7 +139,7 @@ def load_recordings(conn, registry_path):
             LEFT JOIN review_sources r ON r.path=a.source_path
         """):
             kinds[path], sizes[path] = kind, size
-            sources[path] = media_id, stamp, status.capitalize(), duration or 0, error or ""
+            sources[path] = media_id, stamp, STATUS_NAMES.get(status, status), duration or 0, error or ""
     dates = dict(conn.execute("SELECT path, day FROM review_dates"))
     labels = defaultdict(list)
     for path, label in conn.execute("SELECT path, label FROM review_labels ORDER BY label COLLATE NOCASE"):

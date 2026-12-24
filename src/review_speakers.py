@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from review_bookmarks import GOLD, source_key, timestamp
+from review_bookmarks import source_key, timestamp
 from speaker_review import (
     SpeakerReview,
     load_review,
@@ -147,7 +147,7 @@ class SpeakerDialog(QDialog):
         layout.setContentsMargins(18, 16, 18, 14)
         layout.setSpacing(9)
         self.summary = QLabel()
-        self.summary.setStyleSheet("font-size: 17px; font-weight: 600; color: #85d7de")
+        self.summary.setObjectName("speakerTitle")
         self.summary.setToolTip(review.model)
         layout.addWidget(self.summary)
         hint = QLabel("These are estimates. Noise and overlapping voices can split one speaker into several groups.")
@@ -213,7 +213,7 @@ class SpeakerDialog(QDialog):
         row(layout, QLabel("Who spoke here?"), self.assignment, self.confirm, None, button("Done", self.accept))
         footer = QLabel("Saved locally for this recording. Names apply to the group. Confirmation applies to the selected passage.")
         footer.setWordWrap(True)
-        footer.setStyleSheet("color: #afc1cf")
+        footer.setObjectName("summary")
         layout.addWidget(footer)
         self.preview.errorOccurred.connect(lambda *_: self.detail.setText("Cannot play this example. " + self.preview.errorString()))
         self.preview.setSource(QUrl.fromLocalFile(str(path)))
@@ -253,9 +253,9 @@ class SpeakerDialog(QDialog):
                 snippet = " ".join(self.snippets[i])[:100]
                 item = QListWidgetItem(f"{stamp}    {label}    ·    {state}    {snippet}")
                 if turn.uncertain:
-                    item.setForeground(QColor(GOLD))
+                    item.setForeground(QColor(self.parent().theme["warning"]))
                 elif turn.confirmed:
-                    item.setForeground(QColor("#82d9c2"))
+                    item.setForeground(QColor(self.parent().theme["success"]))
                 self.listing.addItem(item)
             self._apply_filter()
 
