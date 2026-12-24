@@ -1,4 +1,5 @@
 faster-whisper
+av
 ultralytics>=8.4.52,<9
 opencv-python
 scenedetect

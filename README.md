@@ -30,6 +30,10 @@ Use **Sort by** or click a column heading to order recordings. The arrow reverse
 
 Right-click a recording or press **Shift+F10** on its row. **Copy file** puts a file-manager item on the clipboard. **Copy path** copies text. **Open containing folder** opens the source directory. **File details** shows catalog information and reads the local media headers. **Retry transcript** runs speech recognition again on that file. When replacing an indexed transcript it keeps the previous files and speech records under the item's `transcript-history/` directory.
 
+### Keyboard video review
+
+Click the video and use **←** or **→** to pause and step to the previous or next frame. Press **Space** to resume. Choose **Settings → Left / Right arrows** or right-click the video to select **One frame**, **1 second**, **5 seconds**, **10 seconds** or **30 seconds**. The choice applies in both directions and is saved for the next launch. Timed jumps preserve playback or pause. The same controls work in full screen. In the library, text fields and menus the arrows keep their normal functions.
+
 ### Clickable timeline
 
 Open a recording and click **Analyze timeline…**, or right-click a filename. Choose the local analyses to run. The same options are available when dropping files and folders. Speech transcription is optional. Existing detections appear automatically beneath the seek bar. The moving vertical line marks playback, and the gold flags above the bar are your own bookmarks.

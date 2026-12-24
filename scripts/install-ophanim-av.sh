@@ -74,7 +74,7 @@ else
 fi
 
 "$VENV_DIR/bin/python" -m pip install --upgrade \
-    faster-whisper \
+    faster-whisper av \
     nvidia-cublas-cu12 nvidia-cudnn-cu12 \
     ultralytics \
     opencv-python-headless numpy \

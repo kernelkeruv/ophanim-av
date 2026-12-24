@@ -18,7 +18,7 @@ from string import Template
 
 import vlc
 from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QDate, QItemSelection, QSettings, QSignalBlocker, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices, QPainter, QPixmap, QIcon, QFont, QColor, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QPainter, QPixmap, QIcon, QFont, QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView, QCheckBox, QCompleter, QDateEdit, QDialog, QDialogButtonBox, QFormLayout,
@@ -169,6 +169,7 @@ class ImportWorker(QThread):
 START_ROLE = Qt.ItemDataRole.UserRole
 BOOKMARK_ROLE = START_ROLE + 1
 SEGMENTS_PER_PAGE = 35
+ARROW_STEPS = {0: "One frame (pause)", 1: "1 second", 5: "5 seconds", 10: "10 seconds", 30: "30 seconds"}
 MAX_EVENTS_PER_VIEW = max(100, int(os.environ.get("OPHANIM_AV_UI_EVENT_LIMIT", "1500")))
 OUTPUT_PATH_ROLE = START_ROLE + 4
 OUTPUT_FILES = (
@@ -346,6 +347,7 @@ class OphanimAVPlayer(QMainWindow):
         font.setPointSizeF(10)
         self.setFont(font)
         self.appearance = ThemeMenu(self, self.settings, self._theme_changed)
+        self._arrow_preferences()
         self._bind_shortcuts()
         self.search_timer = QTimer(self, singleShot=True, interval=85)
         self.search_timer.timeout.connect(self._filter_media)
@@ -573,9 +575,12 @@ class OphanimAVPlayer(QMainWindow):
         action_row.addWidget(self.external_vlc_button)
 
         self.video_frame = VideoCanvas()
+        self.video_frame.setFocusPolicy(Qt.StrongFocus)
         self.video_frame.setMouseTracking(True)
         self.captions = CaptionControls(self)
         self.video_transport = ReviewVideo(self.video_frame, self, self.captions)
+        self.video_transport.stepped.connect(self._tick)
+        self.video_transport.step_error.connect(lambda message: self.statusBar().showMessage(message, 6000))
         self.video_transport.media.tracksChanged.connect(self._embedded_tracks)
         self.captions.changed.connect(self._show_captions)
         self.captions.transcribe.connect(lambda: self._language_dialog(self.current_path))
@@ -815,6 +820,29 @@ class OphanimAVPlayer(QMainWindow):
         if 2 in self.loaded_tabs:
             self._load_outputs()
 
+    def _arrow_preferences(self):
+        self.arrow_menu = self.menuBar().addMenu("Settings").addMenu("Left / Right arrows")
+        self.arrow_group = QActionGroup(self)
+        saved = str(self.settings.value("playback/arrowSeconds", "0"))
+        self.arrow_seconds = next((s for s in ARROW_STEPS if str(s) == saved), 0)
+        for seconds, label in ARROW_STEPS.items():
+            action = self.arrow_menu.addAction(label)
+            action.setData(seconds)
+            action.setCheckable(True)
+            self.arrow_group.addAction(action)
+            action.setChecked(seconds == self.arrow_seconds)
+        self.arrow_group.triggered.connect(self._set_arrow_step)
+        self.video_frame.setToolTip(self.video_frame.toolTip() + "\nClick the video, then use ← / → to step. "
+                                    "Choose the interval in Settings.")
+
+    def _set_arrow_step(self, action):
+        self.arrow_seconds = action.data()
+        self.settings.setValue("playback/arrowSeconds", self.arrow_seconds)
+        self.settings.sync()
+        self.statusBar().showMessage(f"Left / Right arrows · {action.text()}", 4000)
+        if self.player is self.video_transport:
+            self.video_frame.setFocus()
+
     def _bind_shortcuts(self) -> None:
         QShortcut(QKeySequence("F11"), self, activated=self._toggle_fullscreen)
         QShortcut(QKeySequence("Esc"), self, activated=self._leave_fullscreen)
@@ -923,6 +951,7 @@ class OphanimAVPlayer(QMainWindow):
         else:
             self.player = self.video_transport
             self.video_transport.open(path)
+            self.video_frame.setFocus()
         self._reset_captions()
         self._set_rate()
         self.player.play()
@@ -1006,12 +1035,14 @@ class OphanimAVPlayer(QMainWindow):
         self._bookmark_actions(menu.addMenu("Saved bookmarks"))
         fit = menu.addAction("Fit video")
         fit.setEnabled(self.video_frame.edits.zoom > 1)
+        # The context menu is temporary. Share the actions, keeping Settings alive.
+        menu.addMenu(self.arrow_menu.title()).addActions(self.arrow_group.actions())
         chosen = menu.exec(self.video_frame.mapToGlobal(position))
         if chosen == pin:
             self._bookmark_at(position_us)
         elif chosen == fit:
             self.fit_button.click()
-        if playing and (not chosen or chosen == fit):
+        if playing and (not chosen or chosen == fit or chosen in self.arrow_group.actions()):
             self._resume_playback()
         menu.deleteLater()
 
@@ -1497,11 +1528,18 @@ class OphanimAVPlayer(QMainWindow):
             self._reveal_controls()
         if (kind == QEvent.KeyPress and isinstance(watched, QWidget) and watched.window() is self
                 and event.modifiers() == Qt.NoModifier and not isinstance(watched, (QLineEdit, QComboBox, QDateEdit))):
+            if (event.key() in (Qt.Key_Left, Qt.Key_Right) and self.player is self.video_transport
+                    and self.stage.currentWidget() is self.video_frame and not self.seeking
+                    and (watched in (self.video_frame, self.stage, self.bands, self.play_selected)
+                         or self.control_panel.isAncestorOf(watched) and watched is not self.rate)):
+                self._reveal_controls()
+                self.video_transport.step(1 if event.key() == Qt.Key_Right else -1, self.arrow_seconds)
+                return True
             if event.key() == Qt.Key_C and self.captions.isEnabled():
                 self._reveal_controls()
                 self.captions.button.click()
                 return True
-            if event.key() == Qt.Key_Space and self.fullscreen_state is not None:
+            if event.key() == Qt.Key_Space and (self.fullscreen_state is not None or watched is self.video_frame):
                 self._reveal_controls()
                 self._toggle_play()
                 return True
@@ -2211,7 +2249,8 @@ class OphanimAVPlayer(QMainWindow):
             self._show_captions()
         current = current_ms / 1000.0
         length = length_ms / 1000.0
-        self.time_label.setText(f"{format_time(current)} / {format_time(length)}")
+        precise = self.player is self.video_transport and state == vlc.State.Paused
+        self.time_label.setText(f"{format_time(current, precise)} / {format_time(length)}")
         if length_ms and not self.seeking:
             self.position.setValue(round(current_ms * self.position.maximum() / length_ms))
         if self.auto_skip.isChecked() and self.player.is_playing() and self.review_intervals:
@@ -2370,7 +2409,7 @@ class OphanimAVPlayer(QMainWindow):
         self.refresh_timer.stop()
         self.bands.shutdown()
         self.editor.shutdown()
-        self.video_transport.detach()
+        self.video_transport.shutdown()
         self.audio_player.stop()
         self.audio_player.release()
         self.vlc_instance.release()
