@@ -114,6 +114,8 @@ scipy==1.18.0
 sentencepiece==0.2.2
 setuptools==78.1.0
 shellingham==1.5.4
+sherpa-onnx==2.0.4
+sherpa-onnx-core==2.0.4
 shiboken6==6.11.1
 six==1.17.0
 sortedcontainers==2.4.0

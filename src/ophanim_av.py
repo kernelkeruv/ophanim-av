@@ -13,15 +13,17 @@ import sqlite3
 import subprocess
 import sys
 import time
+import tempfile
 import traceback
 from pathlib import Path
 from typing import Any, Iterable
 
-MEDIA_EXTENSIONS = {
-    ".mp4", ".mkv", ".avi", ".mov", ".m4v", ".webm", ".mts", ".m2ts", ".ts",
-    ".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".aax",
-}
-VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".webm", ".mts", ".m2ts", ".ts"}
+from catalog_prune import reconcile
+from catalog_schema import IMAGE_EXTENSIONS, LIBRARY_EXTENSIONS, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS, init_db, init_review
+from speech_languages import (MODES, TRANSLATION_CODES, cue_digest, detect_languages,
+                              language_metadata, mt_code, translate_segments, translation_model)
+
+
 
 
 def now_iso() -> str:
@@ -90,83 +92,14 @@ def fps_from_probe(probe: dict[str, Any]) -> float:
         return 0.0
 
 
-def init_db(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path, timeout=60)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS media (
-            id INTEGER PRIMARY KEY,
-            source_path TEXT NOT NULL UNIQUE,
-            sha256 TEXT NOT NULL,
-            size_bytes INTEGER NOT NULL,
-            mtime_ns INTEGER NOT NULL,
-            duration REAL NOT NULL DEFAULT 0,
-            media_type TEXT NOT NULL,
-            work_dir TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'new',
-            error TEXT,
-            indexed_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_media_sha256 ON media(sha256);
-        CREATE TABLE IF NOT EXISTS media_aliases (
-            source_path TEXT PRIMARY KEY,
-            sha256 TEXT NOT NULL,
-            media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
-            canonical_path TEXT NOT NULL,
-            added_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_media_aliases_sha256 ON media_aliases(sha256);
-        CREATE TABLE IF NOT EXISTS transcript (
-            id INTEGER PRIMARY KEY,
-            media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
-            start REAL NOT NULL,
-            end REAL NOT NULL,
-            text TEXT NOT NULL,
-            confidence REAL,
-            speaker TEXT,
-            sentiment_label TEXT,
-            sentiment_score REAL
-        );
-        CREATE INDEX IF NOT EXISTS idx_transcript_media_start ON transcript(media_id, start);
-        CREATE TABLE IF NOT EXISTS transcript_words (
-            id INTEGER PRIMARY KEY,
-            media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
-            segment_start REAL NOT NULL,
-            start REAL NOT NULL,
-            end REAL NOT NULL,
-            word TEXT NOT NULL,
-            probability REAL
-        );
-        CREATE INDEX IF NOT EXISTS idx_transcript_words_media_start
-            ON transcript_words(media_id, start);
-        CREATE TABLE IF NOT EXISTS events (
-            id INTEGER PRIMARY KEY,
-            media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
-            start REAL NOT NULL,
-            end REAL NOT NULL,
-            kind TEXT NOT NULL,
-            label TEXT NOT NULL,
-            confidence REAL,
-            metadata_json TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_events_media_start ON events(media_id, start);
-        CREATE INDEX IF NOT EXISTS idx_events_kind_label ON events(kind, label);
-        """
-    )
-    return conn
-
-
 def upsert_media(
     conn: sqlite3.Connection,
     source: Path,
     digest: str,
     probe: dict[str, Any],
     work_dir: Path,
+    *,
+    commit: bool = True,
 ) -> int:
     stat = source.stat()
     media_type = "video" if video_stream(probe) else "audio"
@@ -194,7 +127,8 @@ def upsert_media(
     conn.execute("DELETE FROM transcript_words WHERE media_id = ?", (media_id,))
     conn.execute("DELETE FROM transcript WHERE media_id = ?", (media_id,))
     conn.execute("DELETE FROM events WHERE media_id = ?", (media_id,))
-    conn.commit()
+    if commit:
+        conn.commit()
     return media_id
 
 
@@ -218,7 +152,7 @@ def timestamp_vtt(seconds: float) -> str:
     return timestamp_srt(seconds).replace(",", ".")
 
 
-def write_subtitles(work_dir: Path, segments: list[dict[str, Any]]) -> None:
+def write_subtitles(work_dir: Path, segments: list[dict[str, Any]], stem="transcript") -> None:
     srt_lines: list[str] = []
     vtt_lines: list[str] = ["WEBVTT", ""]
     txt_lines: list[str] = []
@@ -236,10 +170,10 @@ def write_subtitles(work_dir: Path, segments: list[dict[str, Any]]) -> None:
             "",
         ])
         txt_lines.append(f"[{timestamp_vtt(segment['start'])}] {text}")
-    (work_dir / "transcript.srt").write_text("\n".join(srt_lines), encoding="utf-8")
-    (work_dir / "transcript.vtt").write_text("\n".join(vtt_lines), encoding="utf-8")
-    (work_dir / "transcript.txt").write_text("\n".join(txt_lines) + "\n", encoding="utf-8")
-    json_dump(work_dir / "transcript.json", segments)
+    (work_dir / f"{stem}.srt").write_text("\n".join(srt_lines), encoding="utf-8")
+    (work_dir / f"{stem}.vtt").write_text("\n".join(vtt_lines), encoding="utf-8")
+    (work_dir / f"{stem}.txt").write_text("\n".join(txt_lines) + "\n", encoding="utf-8")
+    json_dump(work_dir / f"{stem}.json", segments)
 
 
 def _wav_metrics(wav_path: Path) -> tuple[float, float]:
@@ -280,11 +214,19 @@ def transcribe(
     model_name: str,
     device: str,
     compute_type: str,
+    *,
+    language=None,
+    task="transcribe",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     from faster_whisper import WhisperModel
 
     duration, rms_dbfs = _wav_metrics(wav_path)
-    language = os.environ.get("WHISPER_LANGUAGE", "en").strip() or None
+    requested = (language or os.environ.get("WHISPER_LANGUAGE") or "auto").strip().lower()
+    if requested not in MODES:
+        raise ValueError(f"Unsupported Whisper language {requested!r}")
+    mixed = requested == "mixed"
+    language = None if requested in ("auto", "mixed") else requested
+    metadata_name = "transcription-metadata.json" if task == "transcribe" else "translation.en.meta.json"
 
     if duration < 0.50:
         logging.info(
@@ -303,7 +245,7 @@ def transcribe(
             "rms_dbfs": rms_dbfs,
             "skipped_short_audio": True,
         }
-        json_dump(work_dir / "transcription-metadata.json", metadata)
+        json_dump(work_dir / metadata_name, metadata)
         return segments, metadata
 
     logging.info(
@@ -322,16 +264,22 @@ def transcribe(
             cpu_threads=max(1, min(8, os.cpu_count() or 4)),
             num_workers=1,
         )
+        if (mixed or language not in (None, "en") or task == "translate") and not model.model.is_multilingual:
+            raise ValueError("A multilingual Whisper model is required for this language.")
 
         def materialize(vad_filter: bool):
             segment_iter, info = model.transcribe(
                 str(wav_path),
                 language=language,
+                task=task,
+                multilingual=mixed,
+                language_detection_segments=3,
+                language_detection_threshold=0.85,
                 beam_size=5,
                 best_of=5,
                 vad_filter=vad_filter,
-                word_timestamps=True,
-                condition_on_previous_text=True,
+                word_timestamps=task == "transcribe",
+                condition_on_previous_text=not mixed,
             )
             output: list[dict[str, Any]] = []
             for segment in segment_iter:
@@ -365,8 +313,10 @@ def transcribe(
             used_vad = False
 
         metadata = {
+            "requested_language": requested,
+            "task": task,
             "language": info.language,
-            "language_probability": info.language_probability,
+            "language_probability": info.language_probability if language is None else None,
             "duration": info.duration,
             "duration_after_vad": getattr(info, "duration_after_vad", None),
             "model": model_name,
@@ -375,14 +325,15 @@ def transcribe(
             "rms_dbfs": rms_dbfs,
             "vad_filter": used_vad,
         }
-        json_dump(work_dir / "transcription-metadata.json", metadata)
+        json_dump(work_dir / metadata_name, metadata)
         return segments, metadata
     finally:
         if model is not None:
             with contextlib.suppress(Exception):
                 model.model.unload_model()
         model = None
-        _release_cuda()
+        if device == "cuda":
+            _release_cuda()
 
 
 def apply_sentiment(segments: list[dict[str, Any]], device: str) -> None:
@@ -1079,13 +1030,520 @@ def process_media(
     logging.info("Complete %s", source)
 
 
+def check_source(source, before):
+    current = source.stat()
+    if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (
+        before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns
+    ):
+        raise RuntimeError("Source changed while indexing. Run the command again.")
+
+
+def register_copy(conn, source, before, digest, media_id, canonical):
+    conn.execute("INSERT OR REPLACE INTO review_sources(path,mtime_ns) VALUES (?,?)",
+                 (str(source), before.st_mtime_ns))
+    if str(source) == canonical:
+        conn.execute("DELETE FROM media_aliases WHERE source_path=?", (canonical,))
+    else:
+        conn.execute("""
+            INSERT OR REPLACE INTO media_aliases(source_path,sha256,media_id,canonical_path,added_at)
+            VALUES (?,?,?,?,?)
+        """, (str(source), digest, media_id, canonical, now_iso()))
+
+
+def write_review_intervals(conn, media_id, duration, destination):
+    """Write the review leads currently attached to this item as timed intervals."""
+    events = [
+        {"start": row["start"], "end": row["end"], "label": row["label"]}
+        for row in conn.execute(
+            "SELECT start, end, label FROM events WHERE media_id=? ORDER BY start, end, id", (media_id,)
+        )
+    ]
+    json_dump(destination, merge_review_intervals(events, duration))
+
+
+@contextlib.contextmanager
+def speech_update(conn, work, stage, previous, keep_previous):
+    """Publish the timed files alongside the index and retain prior explicit retries."""
+    with tempfile.TemporaryDirectory(prefix=".previous-speech-", dir=work) as scratch:
+        backup = Path(scratch)
+        if keep_previous and previous is not None:
+            history = work / "transcript-history"
+            history.mkdir(mode=0o700, exist_ok=True)
+            prefix = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ-")
+            backup = Path(tempfile.mkdtemp(prefix=prefix, dir=history))
+            with (backup / "previous-index.jsonl").open("w", encoding="utf-8") as out:
+                out.write(json.dumps({"media": dict(previous)}) + "\n")
+                for table in ("transcript", "transcript_words", "events"):
+                    sql = f"SELECT * FROM {table} WHERE media_id=?"
+                    if table == "events":
+                        sql += " AND kind='speech'"
+                    for row in conn.execute(sql, (previous["id"],)):
+                        out.write(json.dumps({table: dict(row)}, ensure_ascii=False) + "\n")
+        replaced = []
+        try:
+            with conn:
+                yield
+                for artifact in sorted(stage.iterdir()):
+                    target = work / artifact.name
+                    if target.exists():
+                        shutil.copy2(target, backup / target.name)
+                    os.replace(artifact, target)
+                    replaced.append(target)
+        except BaseException:
+            for target in reversed(replaced):
+                old = backup / target.name
+                if old.exists():
+                    shutil.copy2(old, target)
+                else:
+                    target.unlink(missing_ok=True)
+            raise
+
+
+def write_translation(stage, original, segments, language, target, digest, *, wav=None, model=None):
+    """Write independent tracks, leaving source text and word timing in the catalog."""
+    if not target:
+        return
+    if target not in TRANSLATION_CODES or not segments:
+        raise ValueError("There is no translatable speech or the requested subtitle language is unavailable.")
+    if mt_code(language) == target:
+        logging.info("Source speech already matches the requested subtitle language.")
+        return
+    stem = f"translation.{target}"
+    if target == "en" and wav is not None:
+        logging.info("Translating speech into English with Whisper")
+        translated, _ = transcribe(wav, stage, model, "cpu", "int8", language=language, task="translate")
+        engine = f"Whisper {model}"
+    else:
+        logging.info("Translating timed text from %s to %s", language, target)
+        translated = translate_segments(segments, language, target)
+        _, engine = translation_model(language, target)
+    if not translated:
+        raise ValueError("Translation returned no speech. The previous transcript was kept.")
+    write_subtitles(stage, translated, stem)
+    json_dump(stage / f"{stem}.meta.json", {
+        "source": language, "target": target, "model": engine, "automatic": True,
+        "source_sha256": digest, "created": now_iso(),
+        "source_srt_sha256": sha256_file(original) if original.is_file() else None,
+        "source_cues_sha256": cue_digest(segments),
+    })
+
+
+def index_one(conn, source, derived, model, *, retry_empty=False, retry=False,
+              language=None, subtitle_language=None, translate_existing=False):
+    """Index speech for exactly one path. Never discover other sources or initialize CUDA."""
+    init_review(conn)
+    before = source.stat()
+    digest = sha256_file(source)
+
+    check_source(source, before)
+    matches = conn.execute("""
+        SELECT * FROM media WHERE sha256=? ORDER BY (source_path=?) DESC,
+            (id IN (SELECT media_id FROM media_aliases WHERE source_path=? AND sha256=?)) DESC, id
+    """, (digest, str(source), str(source), digest)).fetchall()
+    row = None
+    explicit = retry or (language and language != "auto" and not translate_existing)
+    for match in ([] if explicit else matches):
+        if not translate_existing and match["status"] not in ("complete", "transcribed"):
+            continue
+        has_segments = conn.execute("SELECT 1 FROM transcript WHERE media_id=? LIMIT 1", (match["id"],)).fetchone()
+        directory = Path(match["work_dir"])
+        if has_segments or (not retry_empty and (directory / "transcription-metadata.json").is_file()
+                            and (directory / "transcript.json").is_file()
+                            and (directory / "transcript.json").stat().st_size <= 3
+                            and json.loads((directory / "transcript.json").read_text()) == []):
+            row = match
+            break
+
+    if translate_existing and row is None:
+        raise ValueError("There is no saved transcript for this file. Choose Transcribe with Whisper.")
+    if row is not None:
+        if subtitle_language:
+            work = Path(row["work_dir"])
+            work.mkdir(parents=True, exist_ok=True, mode=0o700)
+            saved = language_metadata(work)
+            spoken = language if language and language != "auto" else saved.get("language")
+            if not spoken or spoken == "mixed" or (language == "auto" and saved.get("requested_language") == "mixed"):
+                raise ValueError("Choose the language of the saved transcript to translate it.")
+            segments = conn.execute("SELECT start,end,text FROM transcript WHERE media_id=? ORDER BY start,id",
+                                    (row["id"],)).fetchall()
+            with tempfile.TemporaryDirectory(prefix=".translation-", dir=work) as staging:
+                stage = Path(staging)
+                write_translation(stage, work / "transcript.srt", segments, spoken, subtitle_language, digest)
+                check_source(source, before)
+                with speech_update(conn, work, stage, row, (work / f"translation.{subtitle_language}.srt").exists()):
+                    register_copy(conn, source, before, digest, row["id"], row["source_path"])
+            return
+        with conn:
+            register_copy(conn, source, before, digest, row["id"], row["source_path"])
+        logging.info("Linked existing speech index for %s (SHA-256 %s)", source, digest)
+        return
+
+    existing = matches[0] if matches else None
+    work = Path(existing["work_dir"]) if existing else derived / "items" / digest[:2] / digest
+    work.mkdir(parents=True, exist_ok=True, mode=0o700)
+    probe = ffprobe(source)
+    if not any(stream.get("codec_type") == "audio" for stream in probe.get("streams", [])):
+        raise ValueError("Recording has no audio track to transcribe")
+    logging.info("Transcribing one file on CPU: %s", source)
+    with tempfile.TemporaryDirectory(prefix=".speech-", dir=work) as staging:
+        stage = Path(staging)
+        audio = stage / "audio.wav"
+        extract_audio(source, audio)
+        segments, metadata = transcribe(audio, stage, model, "cpu", "int8", language=language)
+        if existing and not segments and conn.execute(
+            "SELECT 1 FROM transcript WHERE media_id=? LIMIT 1", (existing["id"],)
+        ).fetchone():
+            raise ValueError("No speech was found. The previous transcript was kept.")
+        write_subtitles(stage, segments)
+        spoken = "mixed" if language == "mixed" else metadata.get("language")
+        write_translation(stage, stage / "transcript.srt", segments, spoken, subtitle_language,
+                          digest, wav=audio, model=model)
+        audio.unlink()
+        json_dump(stage / "speech-index.json", {
+            "source_path": str(source), "sha256": digest, "size_bytes": before.st_size,
+            "mtime_ns": before.st_mtime_ns, "indexed_at": now_iso(), "transcription": metadata,
+        })
+        check_source(source, before)
+        with speech_update(conn, work, stage, existing, bool(explicit)):
+            if existing:
+                media_id = existing["id"]
+                canonical = existing["source_path"]
+                conn.execute("DELETE FROM transcript WHERE media_id=?", (media_id,))
+                conn.execute("DELETE FROM transcript_words WHERE media_id=?", (media_id,))
+                conn.execute("DELETE FROM events WHERE media_id=? AND kind='speech'", (media_id,))
+            else:
+                media_id = upsert_media(conn, source, digest, probe, work, commit=False)
+                canonical = str(source)
+            add_transcript(conn, media_id, segments)
+            add_transcript_words(conn, media_id, segments)
+            add_events(conn, media_id, ({"start": segment["start"], "end": segment["end"], "kind": "speech",
+                                        "label": "speech"} for segment in segments))
+            write_review_intervals(conn, media_id, duration_from_probe(probe), stage / "review-intervals.json")
+            conn.execute("""
+                UPDATE media SET status=CASE WHEN status='complete' THEN status ELSE 'transcribed' END,
+                    duration=CASE WHEN media_type='audio' THEN ? ELSE duration END,
+                    error=NULL, indexed_at=? WHERE id=?
+            """, (metadata["duration"], now_iso(), media_id))
+            register_copy(conn, source, before, digest, media_id, canonical)
+    logging.info("Indexed %s with %d timed segments", source, len(segments))
+
+
+def object_frames(source, stride):
+    """Yield oriented photos or sampled video frames with presentation timestamps."""
+    if source.suffix.lower() in IMAGE_EXTENSIONS:
+        from PIL import Image, ImageOps
+        with Image.open(source) as photo:
+            yield 0.0, ImageOps.exif_transpose(photo).convert("RGB")
+        return
+    import av
+    with av.open(str(source)) as container:
+        stream = next((s for s in container.streams.video if not (s.disposition & av.stream.Disposition.attached_pic)), None)
+        if stream is None:
+            raise ValueError("No video track")
+        origin = container.start_time / av.time_base if container.start_time is not None else None
+        for number, frame in enumerate(container.decode(stream)):
+            if frame.time is None:
+                raise ValueError("Video frame has no presentation timestamp")
+            if origin is None:
+                origin = frame.time
+            if number % stride == 0:
+                yield max(0.0, frame.time - origin), frame.to_image()
+
+
+def local_detector(model_name):
+    from ultralytics import YOLO
+    name = "yolo11s.pt" if model_name == "auto" else model_name
+    model = Path(name).expanduser()
+    if not model.is_absolute():
+        cached = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
+        configured = os.environ.get("OPHANIM_AV_MODEL_DIR", "").strip()
+        app_dir = os.environ.get("OPHANIM_AV_APP_DIR", "").strip()
+        candidates = tuple(
+            candidate for candidate in (
+                Path(configured).expanduser() / model if configured else None,
+                Path(app_dir).expanduser() / model if app_dir else None,
+                Path(__file__).resolve().parent / model,
+                cached / "ophanim-av/models/ultralytics" / model,
+            ) if candidate is not None
+        )
+        model = next((p for p in candidates if p.is_file()), candidates[0])
+    if not model.is_file():
+        raise ValueError(
+            f"Local detection weights unavailable: {model}. "
+            "Set YOLO_MODEL to an absolute local weights path or OPHANIM_AV_MODEL_DIR."
+        )
+    return YOLO(str(model)), model
+
+
+def index_objects(conn, source, derived, args, detectors):
+    import cv2
+    from PIL import Image
+    before = source.stat()
+    digest = sha256_file(source)
+    check_source(source, before)
+    matches = conn.execute("SELECT * FROM media WHERE sha256=? ORDER BY (source_path=?) DESC, id",
+                           (digest, str(source))).fetchall()
+    for row in matches:
+        directory = Path(row["work_dir"])
+        previous = directory / "object-index.json"
+        reusable = False
+        if previous.is_file():
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                info = json.loads(previous.read_text())
+                count = conn.execute("SELECT COUNT(*) FROM events WHERE media_id=? AND kind='object'",
+                                     (row["id"],)).fetchone()[0]
+                reusable = (info["sha256"] == digest and count == info["detections"]
+                            and (source.suffix.lower() not in IMAGE_EXTENSIONS
+                                 or (directory / "detected-image.jpg").is_file())
+                            and (source.suffix.lower() not in VIDEO_EXTENSIONS
+                                 or (directory / "annotated-preview.mp4").is_file()))
+        elif row["status"] == "complete" and (directory / "object-events.json").is_file():
+            reusable = True
+        if reusable:
+            with conn:
+                register_copy(conn, source, before, digest, row["id"], row["source_path"])
+            return
+    existing = matches[0] if matches else None
+    work = Path(existing["work_dir"]) if existing else derived / "items" / digest[:2] / digest
+    work.mkdir(parents=True, exist_ok=True, mode=0o700)
+    image = source.suffix.lower() in IMAGE_EXTENSIONS
+    probe = {} if image else ffprobe(source)
+    if not detectors:
+        detectors.append(local_detector(args.object_model))
+    model, weights = detectors[0]
+    stride = max(1, args.object_stride)
+    with tempfile.TemporaryDirectory(prefix=".objects-", dir=work) as temporary:
+        stage = Path(temporary)
+        events = stage / "detections.jsonl"
+        frames = detections = 0
+        writer = None
+        silent_preview = stage / "annotated-preview.silent.mp4"
+        try:
+            with events.open("w", encoding="utf-8") as output:
+                for at, frame in object_frames(source, stride):
+                    result = model.predict(frame, device="cpu", verbose=False, save=False, conf=0.25)[0]
+                    annotated = result.plot()
+                    frames += 1
+                    if image:
+                        Image.fromarray(annotated[..., ::-1]).save(stage / "detected-image.jpg", quality=90)
+                    elif writer is None:
+                        height, width = annotated.shape[:2]
+                        output_fps = max(1.0, fps_from_probe(probe) / stride)
+                        writer = cv2.VideoWriter(
+                            str(silent_preview), cv2.VideoWriter_fourcc(*"mp4v"), output_fps, (width, height),
+                        )
+                        if not writer.isOpened():
+                            raise RuntimeError("Could not create annotated video preview")
+                    if writer is not None:
+                        writer.write(annotated)
+                    for box in result.boxes.data.tolist():
+                        x1, y1, x2, y2, confidence, cls = box
+                        label = result.names[int(cls)]
+                        metadata = {"xyxy": [x1, y1, x2, y2], "width": frame.width, "height": frame.height}
+                        output.write(json.dumps([at, label, confidence, metadata]) + "\n")
+                        detections += 1
+        finally:
+            if writer is not None:
+                writer.release()
+        if not frames:
+            raise ValueError("No decodable image or video frames")
+        if silent_preview.is_file() and silent_preview.stat().st_size:
+            run([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(silent_preview), "-i", str(source),
+                "-map", "0:v:0", "-map", "1:a?", "-c:v", "libx264", "-preset", "fast",
+                "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+                "-shortest", str(stage / "annotated-preview.mp4"),
+            ])
+            silent_preview.unlink(missing_ok=True)
+        json_dump(stage / "object-index.json", {
+            "source_path": str(source), "sha256": digest, "model": weights.name,
+            "model_sha256": sha256_file(weights), "device": "cpu", "confidence_threshold": 0.25,
+            "sample_stride": 1 if image else stride, "frames_examined": frames,
+            "detections": detections, "annotated_preview": not image and (stage / "annotated-preview.mp4").is_file(),
+            "indexed_at": now_iso(),
+        })
+        check_source(source, before)
+        with conn:
+            media_id = existing["id"] if existing else upsert_media(conn, source, digest, probe, work, commit=False)
+            conn.execute("DELETE FROM events WHERE media_id=? AND kind='object'", (media_id,))
+            with events.open(encoding="utf-8") as handle:
+                conn.executemany("""
+                    INSERT INTO events(media_id,start,end,kind,label,confidence,metadata_json)
+                    VALUES(?,?,?,'object',?,?,?)
+                """, ((media_id, at, at, label, conf, json.dumps(meta))
+                      for at, label, conf, meta in map(json.loads, handle)))
+            write_review_intervals(conn, media_id, duration_from_probe(probe), stage / "review-intervals.json")
+            conn.execute("""UPDATE media SET status=CASE WHEN status IN ('complete','transcribed')
+                         THEN status ELSE 'detected' END, media_type=?, indexed_at=? WHERE id=?""",
+                         ("image" if image else "video", now_iso(), media_id))
+            register_copy(conn, source, before, digest, media_id, existing["source_path"] if existing else str(source))
+            for artifact in stage.iterdir():
+                os.replace(artifact, work / artifact.name)
+
+
+def index_video_context(conn, source, derived):
+    """Record scene-change and camera-compensated motion leads for one video.
+
+    These measurements are local automated observations. They identify review
+    points; they do not identify a person, establish an event, or establish
+    the meaning of conduct within a recording.
+    """
+    if source.suffix.lower() not in VIDEO_EXTENSIONS:
+        return
+    before = source.stat()
+    digest = sha256_file(source)
+    check_source(source, before)
+    matches = conn.execute(
+        "SELECT * FROM media WHERE sha256=? ORDER BY (source_path=?) DESC, id",
+        (digest, str(source)),
+    ).fetchall()
+    existing = matches[0] if matches else None
+    work = Path(existing["work_dir"]) if existing else derived / "items" / digest[:2] / digest
+    work.mkdir(parents=True, exist_ok=True, mode=0o700)
+    probe = ffprobe(source)
+    with tempfile.TemporaryDirectory(prefix=".context-", dir=work) as temporary:
+        stage = Path(temporary)
+        scenes = detect_scenes(source, stage)
+        motion = compensated_motion(source, stage)
+        events = [
+            {
+                "start": scene["start"], "end": min(scene["start"] + 1.0, scene["end"]),
+                "kind": "scene", "label": "scene-change", "confidence": None, "metadata": scene,
+            }
+            for scene in scenes[1:]
+        ]
+        events.extend(
+            {
+                "start": item["start"], "end": item["end"], "kind": "motion",
+                "label": item["label"], "confidence": item.get("confidence"), "metadata": item,
+            }
+            for item in motion
+        )
+        json_dump(stage / "av-context-index.json", {
+            "source_path": str(source), "sha256": digest, "size_bytes": before.st_size,
+            "mtime_ns": before.st_mtime_ns, "indexed_at": now_iso(),
+            "scene_detector": {"type": "PySceneDetect AdaptiveDetector", "adaptive_threshold": 3.0, "min_scene_len": 15},
+            "motion_detector": {
+                "type": "OpenCV ORB feature matching with RANSAC alignment",
+                "sample_seconds": 0.5, "active_score_threshold": 0.025,
+            },
+            "scene_changes": len(scenes[1:]), "motion_intervals": len(motion),
+        })
+        check_source(source, before)
+        with conn:
+            media_id = existing["id"] if existing else upsert_media(conn, source, digest, probe, work, commit=False)
+            conn.execute("DELETE FROM events WHERE media_id=? AND kind IN ('scene', 'motion')", (media_id,))
+            add_events(conn, media_id, events)
+            write_review_intervals(conn, media_id, duration_from_probe(probe), stage / "review-intervals.json")
+            conn.execute(
+                "UPDATE media SET status='reviewed', media_type='video', error=NULL, indexed_at=? WHERE id=?",
+                (now_iso(), media_id),
+            )
+            register_copy(conn, source, before, digest, media_id, existing["source_path"] if existing else str(source))
+            for artifact in stage.iterdir():
+                os.replace(artifact, work / artifact.name)
+
+
+def requested_analyses(args):
+    if args.analysis:
+        return set(args.analysis)
+    return {
+        "catalog": set(), "speech": {"speech"}, "objects": {"objects"},
+        "both": {"speech", "objects"}, "context": {"context"},
+        "review": {"speech", "objects", "context"},
+    }.get(args.task or "catalog", set())
+
+
+def process_drop(conn, inputs, derived, args):
+    init_review(conn)
+    paths = {}
+    errors = []
+
+    def collect(path):
+        if path.suffix.lower() in LIBRARY_EXTENSIONS and path.is_file():
+            paths[path.resolve()] = None
+
+    for selected in inputs:
+        if selected.is_dir():
+            for root, _, files in selected.walk(on_error=lambda exc: errors.append(str(exc))):
+                for name in files:
+                    collect(root / name)
+        elif selected.is_file():
+            collect(selected)
+        else:
+            errors.append(f"Unavailable: {selected}")
+    analyses = requested_analyses(args)
+    detectors = []
+    analyzed = 0
+    cataloged = 0
+    for number, path in enumerate(paths, 1):
+        print(f"[{number}/{len(paths)}] {path.name}", flush=True)
+        try:
+            with conn:
+                conn.execute("INSERT OR IGNORE INTO review_sources(path,mtime_ns) VALUES(?,?)",
+                             (str(path), path.stat().st_mtime_ns))
+            cataloged += 1
+            ext = path.suffix.lower()
+            speech = "speech" in analyses and ext in MEDIA_EXTENSIONS
+            objects = "objects" in analyses and ext in VIDEO_EXTENSIONS | IMAGE_EXTENSIONS
+            context = "context" in analyses and ext in VIDEO_EXTENSIONS
+            if speech and ext in VIDEO_EXTENSIONS:
+                speech = any(s.get("codec_type") == "audio" for s in ffprobe(path).get("streams", []))
+            failures = []
+            if speech:
+                try:
+                    index_one(conn, path, derived, args.whisper_model, language=args.language,
+                              subtitle_language=args.subtitle_language)
+                except Exception as error:
+                    failures.append(f"speech: {error}")
+            if objects:
+                try:
+                    index_objects(conn, path, derived, args, detectors)
+                except Exception as error:
+                    failures.append(f"objects: {error}")
+            if context:
+                try:
+                    index_video_context(conn, path, derived)
+                except Exception as error:
+                    failures.append(f"context: {error}")
+            if failures:
+                raise RuntimeError(", ".join(failures))
+            analyzed += bool(speech or objects or context)
+        except Exception as error:
+            errors.append(f"{path.name}: {error}")
+    for error in errors:
+        print(error, file=sys.stderr, flush=True)
+    print(f"{cataloged} cataloged · {analyzed} analyzed or reused · {len(errors)} errors", flush=True)
+    return int(bool(errors))
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Local ophanim media transcription and vision indexer")
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--prune-missing", action="store_true", help="Reconcile missing videos and exit")
+    parser.add_argument("--dry-run", action="store_true", help="Preview missing-video cleanup and exit")
+    inputs.add_argument("--dropped-files", action="store_true", help="Read a JSON list of dropped paths from stdin")
+    parser.add_argument("--task", choices=("catalog", "speech", "objects", "both", "context", "review"))
+    parser.add_argument(
+        "--analysis", action="append", choices=("speech", "objects", "context"),
+        help="Run one local analysis stage; repeat for multiple stages",
+    )
+    inputs.add_argument("--file", type=Path, help="Index speech for just this file on CPU, or reuse a matching transcript")
     parser.add_argument("--source", type=Path, default=Path(os.environ.get("OPHANIM_AV_SOURCE", ".")))
     parser.add_argument("--derived", type=Path, default=Path(os.environ.get("OPHANIM_AV_DERIVED", "./derived")))
     parser.add_argument("--whisper-model", default=os.environ.get("WHISPER_MODEL", "large-v3"))
+    parser.add_argument("--language", choices=MODES, metavar="CODE",
+                        help="Whisper language code, auto, or mixed for detection per window")
+    parser.add_argument("--subtitle-language", choices=TRANSLATION_CODES, metavar="CODE",
+                        help="Create a separate translated subtitle track")
+    parser.add_argument("--detect-language", action="store_true", help="Sample this file locally and report language guesses")
+    parser.add_argument("--translate-existing", action="store_true", help="Translate the existing timed transcript only")
     parser.add_argument("--object-model", default=os.environ.get("YOLO_MODEL", "auto"))
     parser.add_argument("--object-stride", type=int, default=int(os.environ.get("YOLO_STRIDE", "3")))
+    retry = parser.add_mutually_exclusive_group()
+    retry.add_argument("--retry-transcript", action="store_true", help="Run speech recognition again for --file and preserve the previous transcript")
+    retry.add_argument("--retry-empty-transcript", action="store_true", help="Retry speech recognition for a single file with an empty transcript")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--limit", type=int)
     parser.add_argument(
@@ -1105,12 +1563,85 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.detect_language:
+        if not args.file or not args.file.is_file():
+            raise SystemExit("Language detection requires one existing --file")
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        os.environ.setdefault("HF_HOME", str(args.derived / "cache" / "huggingface"))
+        try:
+            duration = duration_from_probe(ffprobe(args.file))
+            print(json.dumps(detect_languages(args.file, args.whisper_model, duration)))
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+            raise SystemExit(str(error)) from error
+        return 0
+    if args.translate_existing and (not args.file or not args.subtitle_language or args.retry_transcript
+                                    or args.retry_empty_transcript or args.analysis or args.task):
+        raise SystemExit("--translate-existing requires --file and --subtitle-language without a retry or batch task")
+    if args.language == "mixed" and args.subtitle_language not in (None, "en"):
+        raise SystemExit("Mixed-language mode supports original speech and English subtitles.")
+    if (args.language or args.subtitle_language) and not (args.file or args.dropped_files):
+        raise SystemExit("Language options require --file or --dropped-files")
+    if (args.retry_transcript or args.retry_empty_transcript) and (args.file is None or args.task is not None or args.analysis):
+        raise SystemExit("A transcription retry requires --file with no other analysis task")
+    if (args.task or args.analysis) and not (args.file or args.dropped_files):
+        raise SystemExit("--task or --analysis requires explicit input paths")
+    if args.dry_run and (args.task or args.analysis or args.dropped_files or args.retry_empty_transcript or args.retry_transcript):
+        raise SystemExit("--dry-run previews missing-video cleanup")
+    target = args.file.expanduser().absolute() if args.file is not None else None
+    missing_video = (target is not None and target.suffix.lower() in VIDEO_EXTENSIONS and
+                     not target.is_file() and not (args.task or args.analysis or args.retry_empty_transcript or args.retry_transcript))
+    if args.dry_run or missing_video or (target is None and not args.dropped_files):
+        try:
+            reconcile(args.derived.expanduser().resolve(), only=target, dry=args.dry_run)
+        except (sqlite3.Error, OSError, ValueError) as error:
+            print(f"Video catalog cleanup failed: {error}", file=sys.stderr)
+            return 1
+        if args.dry_run or args.prune_missing or missing_video:
+            return 0
+    if args.file is None and not args.dropped_files and os.environ.get("OPHANIM_AV_ENABLE_ANALYSIS", "0") != "1":
+        print("OphanimAV media analysis is disabled. Use the player to catalog files and folders.")
+        return 0
     logging.basicConfig(
         level=getattr(logging, args.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(message)s",
     )
     source = args.source.expanduser().resolve()
     derived = args.derived.expanduser().resolve()
+    if args.file is not None or args.dropped_files:
+        if args.file is not None:
+            target = args.file.expanduser().resolve()
+            if not target.is_file() or target.suffix.lower() not in LIBRARY_EXTENSIONS:
+                raise SystemExit(f"Expected one supported file: {target}")
+            inputs = [target]
+        else:
+            raw = json.load(sys.stdin)
+            if not isinstance(raw, list) or not all(isinstance(p, str) and p.strip() for p in raw):
+                raise SystemExit("Expected a list of dropped file or folder paths")
+            inputs = [Path(p).expanduser() for p in raw]
+        if derived.exists() and not derived.is_dir():
+            raise SystemExit(f"Library path is not a directory: {derived}")
+        derived.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(derived, 0o700)
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["YOLO_OFFLINE"] = "true"
+        os.environ["YOLO_AUTOINSTALL"] = "false"
+        os.environ.setdefault("HF_HOME", str(derived / "cache" / "huggingface"))
+        try:
+            with contextlib.closing(init_db(derived / "catalog.sqlite3")) as conn:
+                if args.dropped_files or args.task or args.analysis:
+                    args.task = args.task or "catalog"
+                    return process_drop(conn, inputs, derived, args)
+                if target.suffix.lower() in IMAGE_EXTENSIONS:
+                    raise ValueError("For a still image, choose --task objects")
+                index_one(conn, target, derived, args.whisper_model, retry_empty=args.retry_empty_transcript,
+                          retry=args.retry_transcript, language=args.language, subtitle_language=args.subtitle_language,
+                          translate_existing=args.translate_existing)
+        except Exception as error:
+            logging.error("Single-file indexing failed: %s", error)
+            return 1
+        return 0
     if not source.is_dir():
         raise SystemExit(f"Source directory does not exist: {source}")
     derived.mkdir(parents=True, exist_ok=True)
@@ -1137,6 +1668,9 @@ def main() -> int:
     device, compute_type = gpu_device()
     logging.info("Compute device: %s; Whisper compute type: %s", device, compute_type)
     paths = discover(source)
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_sources'").fetchone():
+        imported = (Path(row[0]) for row in conn.execute("SELECT path FROM review_sources"))
+        paths = sorted(set(paths).union(path for path in imported if path.suffix.lower() in MEDIA_EXTENSIONS and path.is_file()), key=lambda p: str(p).casefold())
     if args.retry_incomplete:
         retry_paths = {
             str(row[0])

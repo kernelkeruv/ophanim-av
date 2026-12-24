@@ -1,9 +1,85 @@
 # OphanimAV Reviewer
 
 
-A local-first media review application built around libVLC, Faster-Whisper, PySide6, OpenCV and Ultralytics. It indexes audio and video, creates timed transcripts, provides clickable word seeking, detects scenes, motion and objects, and preserves original media as read-only input.
+A local-first media review application built around Qt Multimedia, libVLC, Faster-Whisper, PySide6, OpenCV and Ultralytics. It indexes audio and video, creates timed transcripts, provides clickable word seeking, detects scenes, motion and objects, and preserves original media as read-only input.
 
 <img width="1600" height="900" alt="image" src="https://github.com/user-attachments/assets/7ae0bb96-e5f6-4ec6-8c31-77114bea4508" />
+
+## Reviewing recordings
+
+Use **Inspect** to open a local file directly. **Media metadata** shows tracks, channel layouts, timing, recorded QuickTime tags and available Finder type/creator codes. **Image fingerprint** prints the file SHA-256 and a first-frame grayscale OpenCV perceptual hash for similarity searches. **Apple profile or MDM record** inventories recognized fields in local profiles, provisioning records, exported MDM plists and enrollment-token envelopes. It displays field presence and hashes without printing token or certificate contents. Signed-envelope reports distinguish extraction from signature verification.
+
+```sh
+ophanim-player --inspect-media "/path/to/recording.mov"
+ophanim-player --inspect-image "/path/to/photo.png"
+ophanim-player --inspect-profile "/path/to/export.mobileconfig"
+ophanim-player --analyze-file "/path/to/recording.m4a"
+```
+
+Open `ophanim-player`. **Add files** and **Add folder** catalog locations and file dates locally. Adding a folder includes its subfolders. Select one row and choose **Play selected recording** to play the source. Existing transcripts and analysis events are available on their respective tabs.
+
+Drag local files or folders from your file manager onto the player. Choose **Add to library** to catalog them immediately, or select **Transcribe speech**, **Detect objects**, and/or **Analyze video scene changes and camera-compensated motion**, then choose **Add and analyze**. Folder drops include subfolders. Speech applies to audio and video with audio tracks. Object detection applies to JPEG, PNG, WebP, BMP, TIFF and sampled video frames. Scene and motion analysis applies only to video. Processing uses local model files and only the dropped inputs. Open the **Transcript** or **Analysis events** tab for results. For photos, **Show annotated preview** displays the detected boxes. For video, an annotated proxy preserves timing and includes the original audio when available.
+
+Each local analysis folder retains a source SHA-256, source size and modification time, the local model SHA-256 for object detection, the sampling or detector settings, and the generated derivative files. Automated object, scene, motion, and transcription results are review leads; they do not identify a speaker or person, establish what occurred, or establish the meaning of a recording.
+
+Use **Case**, **Folder**, **From** and **To** together. Hover over a recording to see its full path and where its displayed date came from. Dates use a date in the filename, then a date in an enclosing folder, then local file modification time when available. Select one or more rows and choose **Organize selection** to add or remove a case or collection label, or enter a known recording date. HRTO and LTB shortcuts match those terms in labels and source paths. A named collection matches only its assigned recordings.
+
+Choose **File → Index one recording…** to paste a path, or **File → Index selected recording** for the selected row. The equivalent command is `ophanim-index --file "/absolute/path/to/recording.mp3"`. This checks SHA-256, links an existing timed transcript when available, and otherwise transcribes speech locally on CPU using the cached model. The job can finish after the player closes. Open the result directly with `ophanim-player --select-file "/absolute/path/to/recording.mp3"`.
+
+Use **Sort by** or click a column heading to order recordings. The arrow reverses the order. **Group by** puts recordings into sections by media type, format, file-size range, folder, date, or analysis status. Size sorting uses bytes. Hover over Size for the exact count.
+
+Right-click a recording or press **Shift+F10** on its row. **Copy file** puts a file-manager item on the clipboard. **Copy path** copies text. **Open containing folder** opens the source directory. **File details** shows catalog information and reads the local media headers. **Retry transcript** runs speech recognition again on that file. When replacing an indexed transcript it keeps the previous files and speech records under the item's `transcript-history/` directory.
+
+### Languages and subtitles
+
+Open a recording and click **Transcript → Transcribe / translate…**, or right-click a library filename. Whisper checks short speech samples locally. Select **Use German** or another suggested language, pick a language manually, or choose **Auto-detect** to check the recording again during transcription. **Mixed languages** rechecks the language in each Whisper window. Short switches within a window can be missed. Skip the sample check if you already know the language. Batch drops offer automatic detection per recording or a fixed language for the selection.
+
+**Also translate to** creates a separate timed track. For example, choose German speech and English subtitles. To translate an existing timed transcript without replacing its wording or word times, select **Translate the saved transcript only** and specify its source language if needed. New source transcripts keep the previous version in `transcript-history/`. The **Analysis folder** contains `transcript.srt`, `transcript.vtt` and the translated files such as `translation.en.srt` and `translation.de.vtt`. Each translated track has a model and source record in its matching `.meta.json`. Review automated text, timing and translations against the recording.
+
+Click **CC** or press **C** to show or hide captions at the current playback time. The adjacent menu selects the original, a translation, both together or an external SRT or WebVTT file. The player also finds matching subtitle files beside the recording. If the analysis SRT is missing, timed catalog text supplies the original captions. Audio recordings display caption text in the playback area. Captions are generated before playback and remain separate from the source video.
+
+Drag the horizontal handle above **Transcript** and **Analysis events** to adjust their height. The player remembers the split. Double-click the handle to reset it. Press **F11**, double-click the video, or click **Full screen**. Move the pointer to reveal the controls during playback. **Space** pauses or resumes in fullscreen. **Esc** restores the previous layout.
+
+The indexer also accepts these commands for individual recordings.
+
+```sh
+ophanim-index --file "/path/to/recording.mp4" --detect-language
+ophanim-index --file "/path/to/recording.mp4" --language de --subtitle-language en
+ophanim-index --file "/path/to/recording.mp4" --translate-existing --language en --subtitle-language de
+```
+
+The local models include [Whisper](https://github.com/openai/whisper) for transcription and fresh English speech translations, [M2M100](https://huggingface.co/facebook/m2m100_418M) for multilingual text translation, and [OPUS-MT English to German by Helsinki-NLP](https://huggingface.co/Helsinki-NLP/opus-mt-en-de) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The installer verifies downloaded files and converts the two text translation models to CTranslate2 int8. To install them separately, run `python speech_languages.py --install-translation` in the installed app directory with its virtual environment active. Playback and speech sampling use local files.
+
+### Tags, bookmarks and speaker review
+
+Right-click a library filename or the name above playback and choose **Add tag / case / collection**. Choose a saved name or **New tag / case / collection…**. With a long list, **Find existing…** searches all names by any part of the label or case number. A check mark means all selected files already have that label. The **Case** filter shows matching recordings. Use **Organize selection…** to remove a label.
+
+During video playback, press **Ctrl+B**, click **Bookmark**, or right-click the picture to capture the displayed frame time. Enter a name and optional notes. **Show in Analysis events** adds an entry to the **bookmark** filter. Click a yellow flag to pause there. Right-click it to edit or delete it. The arrow beside **Bookmark** lists all saved times, including flags that overlap at this zoom level. Auto-skip allows time around a bookmark.
+
+Open audio or video, then choose **Transcript → Confirm speakers…**. The first run groups speech locally and plays an example of the first estimated speaker. Use **Another example** if a voice is hard to hear. Enter a name and press **Enter** to hear the next group. Use **Same voice as → Merge…** for duplicate groups. The original estimate stays visible beside the current group count.
+
+**Uncertain only** includes short passages, overlaps, weak matches, isolated examples and unmatched speech cues. Listen, choose a speaker, **New speaker…**, or **Unclear / no speech**, then choose **Confirm & next**. If the voice changes within a passage, pause at the change and choose **Split here** to assign the second part separately. Naming a group leaves individual passages open for review. The transcript distinguishes suggested and confirmed assignments. Noise can cause missed voices, spurious detections and incorrect groupings.
+
+Bookmarks and speaker decisions stay in the local catalog for that path, file size and modification time. Altering or moving a file can separate it from its review. Original recordings, subtitle files and generated transcript rows remain intact. Speaker names are local to one recording. Confirmation updates the review and prioritizes confirmed examples. The player does not train a model or identify people across recordings.
+
+The installer fetches checksum-pinned [sherpa-onnx models](https://k2-fsa.github.io/sherpa/onnx/speaker-diarization/models.html) for pyannote segmentation and WeSpeaker embeddings. To restore them, run `python speaker_diarization.py --install-models` in the installed app directory with the app's virtual environment active. Speaker review uses the first audio track, runs on CPU and requires no account. It is independent of the optional indexer diarization setting.
+
+### Edit and export video
+
+Hold **Ctrl** and scroll up or down over the picture to zoom at the pointer from 1× to 8×. Drag the zoomed picture to pan. Click **Fit** beside the zoom level to show the whole frame again. The recording's right-click menu and **Video edits** provide clockwise, counterclockwise and 180° rotation, horizontal and vertical flips, and brightness, contrast and gamma sliders. **Fit entire frame** clears the crop. **Reset all edits** restores the original view. Edits for each file are kept while the window stays open.
+
+Choose **Save edited copy…** or **Ctrl+Shift+S** for a new H.264 MP4. The crop and color adjustments apply to the exported video. Zoom uses the selected pixels at native resolution, with up to one padding pixel per axis for encoding. FFmpeg copies compatible audio tracks and converts other audio to AAC. The default destination is an **Ophanim edits** folder beside the source. The export contains the selected video and its audio tracks. Review captions and interactive detection boxes are display overlays. If an annotated preview is open in the main edit menu, its baked-in annotations are part of the video being saved.
+
+### Clean missing videos from the catalog
+
+```sh
+ophanim-index --prune-missing --dry-run
+ophanim-index --prune-missing
+```
+
+The first command previews the paths. The second applies the cleanup. A normal `ophanim-index` run also reconciles missing videos. To check just one path, use `ophanim-index --file "/absolute/path/to/missing.mov" --dry-run`, then omit `--dry-run` to apply. Cleanup defers unavailable storage and ambiguous copies. It promotes a surviving copy after checking its SHA-256, retaining the media ID and transcript. Before a removal it snapshots affected index records under `prune-history/` in the library. Source recordings and existing analysis directories are retained.
+
+Automatic media analysis is disabled by default. The optional command-line analysis pass requires `OPHANIM_AV_ENABLE_ANALYSIS=1` in the local configuration and an explicit start. The review library works independently of this pass.
 
 ## Privacy boundary
 

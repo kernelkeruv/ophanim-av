@@ -1,59 +1,172 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import datetime as dt
-import hashlib
+import argparse
 import html
 import json
 import os
+import re
+import signal
 import sqlite3
 import subprocess
+import tempfile
 import sys
 from bisect import bisect_right
 from pathlib import Path
 from shutil import which
 
 import vlc
-from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QDate, QItemSelection, QSettings, QSignalBlocker, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QPainter, QPixmap, QIcon, QFont, QPalette, QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
+    QAbstractItemView, QCheckBox, QCompleter, QDateEdit, QDialog, QDialogButtonBox, QFormLayout,
+    QGridLayout, QHeaderView, QTableView, QTabWidget, QStackedWidget, QStyle,
     QComboBox,
     QFileDialog,
-    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
+    QListView,
+    QListWidget, QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
-    QSlider,
     QSplitter,
-    QTabWidget,
+    QSplitterHandle,
     QTextBrowser,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 
-MEDIA_EXTENSIONS = {
-    ".mp4", ".mkv", ".avi", ".mov", ".m4v", ".webm", ".mts", ".m2ts", ".ts",
-    ".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".aax",
-}
+from catalog_schema import IMAGE_EXTENSIONS, LIBRARY_EXTENSIONS, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS, init_db, init_review
+from file_actions import copy_paths, file_menu
+from review_bookmarks import (GOLD, BookmarkDialog, BookmarkTimeline, delete_bookmark,
+                              load_bookmarks, save_bookmark, source_key)
+from review_video import ReviewVideo
+from review_captions import CaptionControls
+from review_languages import LanguageDialog, LanguageOptions, index_launcher
+from speech_languages import language_metadata
+from review_speakers import confirm_speakers
+from speaker_review import load_review
+from video_editor import VideoCanvas, VideoEditor
+from review_library import (GROUPS, HEADERS, CatalogReader, LibraryModel, add_label,
+                            in_folder, saved_labels, sort_recordings)
+from studio_inspectors import INSPECTIONS, add_inspection_arguments, add_inspection_menu, run_requested_inspection, show_inspection
 
-STATUS_STYLES = {
-    "complete": ("#1b5e20", "#ffffff"),
-    "processing": ("#f9a825", "#111111"),
-    "queued": ("#1565c0", "#ffffff"),
-    "new": ("#546e7a", "#ffffff"),
-    "failed": ("#b71c1c", "#ffffff"),
-}
 
-STATUS_ORDER = ("failed", "processing", "queued", "complete", "new")
+class PanelHandle(QSplitterHandle):
+    def __init__(self, parent):
+        super().__init__(Qt.Vertical, parent)
+        self.setToolTip("Drag to resize Transcript and Analysis events. Double-click for the default height.")
+        self.setCursor(Qt.SplitVCursor)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            y = self.height() // 2
+            painter.fillRect(0, y, self.width(), 1, QColor("#394d5c"))
+            painter.fillRect(self.width() // 2 - 32, y - 2, 64, 5,
+                             QColor("#85d7de" if self.underMouse() else "#6e899e"))
+
+    def mouseDoubleClickEvent(self, event):
+        self.splitter().setSizes([520, 285])
+        event.accept()
+
+
+class ReviewSplitter(QSplitter):
+    def createHandle(self):
+        return PanelHandle(self)
+
+
+class PhotoView(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.picture = QPixmap()
+        self.setMinimumSize(160, 120)
+
+    def load(self, path):
+        from PIL import Image, ImageOps
+        from PIL.ImageQt import ImageQt
+        with Image.open(path) as image:
+            image.thumbnail((2048, 2048))
+            oriented = ImageOps.exif_transpose(image).convert("RGBA")
+            self.picture = QPixmap.fromImage(ImageQt(oriented))
+        self.update()
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.fillRect(self.rect(), QColor("#090f16"))
+            if self.picture.isNull():
+                return
+            size = self.picture.size().scaled(self.size(), Qt.KeepAspectRatio)
+            target = self.rect()
+            target.setSize(size)
+            target.moveCenter(self.rect().center())
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            painter.drawPixmap(target, self.picture, self.picture.rect())
+
+
+class ImportWorker(QThread):
+    progress = Signal(int, str)
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, selections, db_path, known_paths):
+        super().__init__()
+        self.selections = selections
+        self.db_path = db_path
+        self.known_paths = known_paths
+
+    def run(self):
+        conn = None
+        try:
+            paths = {}
+            errors = []
+            seen = 0
+
+            def scan_error(error):
+                errors.append(str(error))
+
+            for selected in map(Path, self.selections):
+                candidates = (selected,)
+                if selected.is_dir():
+                    candidates = (root / name for root, _, files in selected.walk(on_error=scan_error)
+                                  for name in files)
+                for candidate in candidates:
+                    if self.isInterruptionRequested():
+                        return
+                    if candidate.suffix.lower() not in LIBRARY_EXTENSIONS:
+                        continue
+                    try:
+                        path = candidate.resolve(strict=True)
+                        if not path.is_file():
+                            continue
+                        seen += 1
+                        if str(path) not in self.known_paths:
+                            paths[str(path)] = path.stat().st_mtime_ns
+                        if seen % 100 == 0:
+                            self.progress.emit(seen, path.name)
+                    except (OSError, RuntimeError) as error:
+                        errors.append(str(error))
+            conn = sqlite3.connect(self.db_path, timeout=5)
+            with conn:
+                conn.executemany("INSERT OR IGNORE INTO review_sources VALUES (?, ?)", paths.items())
+            self.completed.emit((conn.total_changes, seen, errors))
+        except Exception as error:
+            self.failed.emit(str(error))
+        finally:
+            if conn is not None:
+                conn.close()
+
+
+START_ROLE = Qt.ItemDataRole.UserRole
+BOOKMARK_ROLE = START_ROLE + 1
+SEGMENTS_PER_PAGE = 35
 MAX_EVENTS_PER_VIEW = max(100, int(os.environ.get("OPHANIM_AV_UI_EVENT_LIMIT", "1500")))
+OUTPUT_PATH_ROLE = START_ROLE + 4
 OUTPUT_FILES = (
     ("SRT captions", "transcript.srt"),
     ("WebVTT captions", "transcript.vtt"),
@@ -69,178 +182,6 @@ OUTPUT_FILES = (
 )
 
 
-def sha256_file(path: Path, chunk_size: int = 8 * 1024 * 1024) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(chunk_size):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def load_registry(path: Path) -> list[dict]:
-    if not path.is_file():
-        return []
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(value, list):
-            return [entry for entry in value if isinstance(entry, dict) and entry.get("path")]
-    except Exception:
-        return []
-    return []
-
-
-class MediaRowWidget(QWidget):
-    def __init__(self, status: str, name: str, parent: str, duration: str) -> None:
-        super().__init__()
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 3, 4, 3)
-        layout.setSpacing(8)
-        pill = QLabel(status.upper())
-        background, foreground = STATUS_STYLES.get(status, ("#455a64", "#ffffff"))
-        pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pill.setMinimumWidth(78)
-        pill.setStyleSheet(
-            f"QLabel {{ background: {background}; color: {foreground}; "
-            "border-radius: 9px; padding: 3px 8px; font-weight: 700; }}"
-        )
-        layout.addWidget(pill, 0, Qt.AlignmentFlag.AlignTop)
-        detail = QLabel(
-            f"<b>{html.escape(name)}</b> &nbsp; {html.escape(duration)}"
-            f"<br><span style='color:#9aa4af'>{html.escape(parent)}</span>"
-        )
-        detail.setWordWrap(True)
-        detail.setTextFormat(Qt.TextFormat.RichText)
-        detail.setStyleSheet("background: transparent;")
-        layout.addWidget(detail, 1)
-
-
-class ImportWorker(QThread):
-    progress = Signal(int, int, str)
-    completed = Signal(object)
-    failed = Signal(str)
-
-    def __init__(self, selections: list[str], db_path: Path, registry_path: Path) -> None:
-        super().__init__()
-        self.selections = selections
-        self.db_path = db_path
-        self.derived_dir = db_path.parent
-        self.registry_path = self.derived_dir / "intake-sources.json"
-        self.import_worker: ImportWorker | None = None
-        self.registry_path = registry_path
-
-    def run(self) -> None:
-        try:
-            candidates: list[Path] = []
-            for raw in self.selections:
-                selected = Path(raw).expanduser()
-                if selected.is_file() and selected.suffix.lower() in MEDIA_EXTENSIONS:
-                    candidates.append(selected.resolve())
-                elif selected.is_dir():
-                    candidates.extend(
-                        path.resolve()
-                        for path in selected.rglob("*")
-                        if path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS
-                    )
-            unique_candidates = list(dict.fromkeys(candidates))
-            registry = load_registry(self.registry_path)
-            registry_paths = {str(Path(entry["path"]).expanduser().resolve()): entry for entry in registry}
-            registry_hashes = {str(entry.get("sha256")): entry for entry in registry if entry.get("sha256")}
-
-            conn = sqlite3.connect(self.db_path, timeout=30)
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                "SELECT source_path, sha256, status FROM media"
-            ).fetchall()
-            aliases = []
-            if sql_table_exists(conn, "media_aliases"):
-                aliases = conn.execute(
-                    "SELECT source_path, sha256, canonical_path FROM media_aliases"
-                ).fetchall()
-            conn.close()
-
-            known_paths: dict[str, str] = {}
-            known_hashes: dict[str, str] = {}
-            for row in rows:
-                try:
-                    resolved = str(Path(row["source_path"]).expanduser().resolve())
-                except Exception:
-                    resolved = str(row["source_path"])
-                known_paths[resolved] = f"catalog status {row['status']}"
-                if row["sha256"]:
-                    known_hashes[str(row["sha256"])] = str(row["source_path"])
-            for row in aliases:
-                known_paths[str(row["source_path"])] = "catalog alias"
-                if row["sha256"]:
-                    known_hashes[str(row["sha256"])] = str(row["canonical_path"])
-
-            added: list[dict] = []
-            already: list[dict] = []
-            errors: list[dict] = []
-            total = len(unique_candidates)
-            for index, candidate in enumerate(unique_candidates, start=1):
-                self.progress.emit(index, total, candidate.name)
-                candidate_text = str(candidate)
-                if candidate_text in registry_paths:
-                    already.append({"path": candidate_text, "reason": "path already queued"})
-                    continue
-                if candidate_text in known_paths:
-                    already.append({"path": candidate_text, "reason": known_paths[candidate_text]})
-                    continue
-                try:
-                    digest = sha256_file(candidate)
-                    size = candidate.stat().st_size
-                except Exception as error:
-                    errors.append({"path": candidate_text, "reason": str(error)})
-                    continue
-                duplicate_target = known_hashes.get(digest)
-                if duplicate_target:
-                    already.append({
-                        "path": candidate_text,
-                        "reason": f"same SHA-256 as {duplicate_target}",
-                    })
-                    continue
-                duplicate_entry = registry_hashes.get(digest)
-                if duplicate_entry:
-                    already.append({
-                        "path": candidate_text,
-                        "reason": f"same SHA-256 as queued {duplicate_entry.get('path')}",
-                    })
-                    continue
-                entry = {
-                    "path": candidate_text,
-                    "sha256": digest,
-                    "size_bytes": size,
-                    "added_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                }
-                registry.append(entry)
-                registry_paths[candidate_text] = entry
-                registry_hashes[digest] = entry
-                known_hashes[digest] = candidate_text
-                added.append(entry)
-
-            self.registry_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.registry_path.with_suffix(self.registry_path.suffix + ".tmp")
-            temporary.write_text(
-                json.dumps(registry, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
-            os.chmod(temporary, 0o600)
-            os.replace(temporary, self.registry_path)
-            self.completed.emit({
-                "selected": total,
-                "added": added,
-                "already": already,
-                "errors": errors,
-            })
-        except Exception as error:
-            self.failed.emit(str(error))
-
-START_ROLE = Qt.ItemDataRole.UserRole
-MEDIA_ROLE = Qt.ItemDataRole.UserRole + 1
-KIND_ROLE = Qt.ItemDataRole.UserRole + 2
-STATUS_ROLE = Qt.ItemDataRole.UserRole + 3
-OUTPUT_PATH_ROLE = Qt.ItemDataRole.UserRole + 4
-
-
 def format_time(seconds: float, milliseconds: bool = False) -> str:
     value = max(0.0, float(seconds))
     whole = int(value)
@@ -252,6 +193,67 @@ def format_time(seconds: float, milliseconds: bool = False) -> str:
     return f"{hours:02}:{minutes:02}:{secs:02}"
 
 
+class EventModel(QAbstractListModel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.rows = []
+        self.visible = []
+        self.error = ""
+        self.kind = "all"
+
+    def set_events(self, rows, error=""):
+        self.rows = rows
+        self.error = error if not rows else ""
+        self.filter_kind(self.kind)
+
+    def filter_kind(self, kind):
+        self.beginResetModel()
+        self.kind = kind
+        self.visible = self.rows if kind == "all" else [r for r in self.rows if r["kind"] == kind]
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        if parent.isValid():
+            return 0
+        return len(self.visible) or int(bool(self.error) and self.kind == "all")
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        if not self.visible:
+            return f"Indexer error: {self.error}" if role == Qt.DisplayRole else None
+        row = self.visible[index.row()]
+        if role == START_ROLE:
+            return row["start"]
+        if row["kind"] == "bookmark":
+            mark = row["bookmark"]
+            if role == BOOKMARK_ROLE:
+                return mark
+            if role == Qt.DisplayRole:
+                return f"⚑  {mark.summary}"
+            if role == Qt.ForegroundRole:
+                return QColor(GOLD)
+            if role == Qt.ToolTipRole:
+                return mark.tooltip
+            return None
+        if role == Qt.ToolTipRole:
+            return row["metadata_json"]
+        if role != Qt.DisplayRole:
+            return None
+        extra = ""
+        if row["kind"] == "object":
+            try:
+                meta = json.loads(row["metadata_json"] or "{}")
+                if isinstance(meta, dict) and "track_id" in meta:
+                    extra = f"  track={meta['track_id']}"
+            except ValueError:
+                pass
+        if row["confidence"] is not None:
+            extra += f"  conf={row['confidence']:.2f}"
+        return (f"{format_time(row['start'], True)} – {format_time(row['end'], True)}   "
+                f"{row['kind']} · {row['label']}{extra}")
+
+
 def sql_table_exists(conn: sqlite3.Connection, name: str) -> bool:
     return conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
@@ -259,168 +261,376 @@ def sql_table_exists(conn: sqlite3.Connection, name: str) -> bool:
 
 
 class OphanimAVPlayer(QMainWindow):
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, select_file=None) -> None:
         super().__init__()
         self.db_path = db_path
+        self.pending_selection = select_file
+        self.refresh_open_after_job = False
+        self.speech_job = None
+        self.speech_log = None
+        self.transcribing_path = None
+        self.pending_subtitles = None
+        self.settings = QSettings("OphanimAV", "ReviewPlayer")
+        self.fullscreen_state = None
+        self.controls_timer = QTimer(self, singleShot=True, interval=2800)
+        self.controls_timer.timeout.connect(self._hide_fullscreen_controls)
         self.derived_dir = db_path.parent
         self.registry_path = self.derived_dir / "intake-sources.json"
         self.import_worker: ImportWorker | None = None
-        self.conn = sqlite3.connect(db_path, timeout=30)
+        self.conn = init_db(db_path) if not db_path.exists() else sqlite3.connect(db_path, timeout=5)
+        init_review(self.conn)
+        self.records = []
+        self.catalog_reader = None
+        self.closing = False
+        self.reload_pending = False
+        self.catalog_ready = False
+        self.sort_column = 0
+        self.sort_descending = True
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA busy_timeout=3000")
-        self.conn.execute("PRAGMA query_only=ON")
         self.current_media_id: int | None = None
         self.current_path: Path | None = None
         self.current_work_dir: Path | None = None
         self.current_status = ""
         self.current_error = ""
+        self.bookmark_key = None
+        self.bookmarks = []
+        self.speaker_labels = {}
+        self.speaker_key = None
         self.review_intervals: list[dict] = []
         self.word_starts: list[float] = []
         self.word_records: list[sqlite3.Row | dict] = []
-        self.active_word_index = -1
+        self.active_word_index = None
+        self.transcript_segments = []
+        self.transcript_page = 0
+        self.json_words = {}
+        self.has_sql_words = False
+        self.loaded_tabs = set()
         self.last_catalog_signature: tuple | None = None
         self.seeking = False
         self.opened_playback_path: Path | None = None
-        self.catalog_counts: dict[str, int] = {}
+        self.selected_recording_path: Path | None = None
 
         self.vlc_instance = vlc.Instance(
             "--no-video-title-show",
             "--quiet",
             "--avcodec-hw=any",
         )
-        self.player = self.vlc_instance.media_player_new()
+        self.audio_player = self.vlc_instance.media_player_new()
+        self.player = self.audio_player
 
+        asset = Path(__file__).resolve().parent / "assets" / "ophanimav.png"
+        if not asset.is_file():
+            asset = asset.parent.parent.parent / "assets" / "ophanimav.png"
+        self.brand_icon = QIcon.fromTheme("ophanimav", QIcon(str(asset)))
+        self.setWindowIcon(self.brand_icon)
         self.setWindowTitle("OphanimAV Review Player")
-        self.resize(1720, 980)
+        available = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1460, available.width()), min(870, available.height() - 35))
         self._build_ui()
         self._apply_theme()
         self._bind_shortcuts()
+        self.search_timer = QTimer(self, singleShot=True, interval=85)
+        self.search_timer.timeout.connect(self._filter_media)
+        self.media_search.textChanged.connect(lambda _: self.search_timer.start())
+        self._update_actions()
+        self._set_import_controls(False)
         self._refresh_catalog(force=True)
 
         self.timer = QTimer(self)
         self.timer.setInterval(200)
+        self.last_tick = None
         self.timer.timeout.connect(self._tick)
-        self.timer.start()
 
         self.refresh_timer = QTimer(self)
-        self.refresh_timer.setInterval(5000)
+        self.refresh_timer.setInterval(10000)
         self.refresh_timer.timeout.connect(self._refresh_catalog)
         self.refresh_timer.start()
-
-        self.event_search_timer = QTimer(self)
-        self.event_search_timer.setSingleShot(True)
-        self.event_search_timer.setInterval(250)
-        self.event_search_timer.timeout.connect(self._reload_events)
+        self.speech_timer = QTimer(self, interval=500)
+        self.speech_timer.timeout.connect(self._check_index_job)
+        self.setAcceptDrops(True)
+        QApplication.instance().installEventFilter(self)
 
     def _build_ui(self) -> None:
         menu = self.menuBar().addMenu("File")
+        self.index_action = menu.addAction("Index one recording…")
+        self.index_action.triggered.connect(self._choose_index_file)
+        self.index_selected = menu.addAction("Index selected recording")
+        self.index_selected.triggered.connect(lambda: self._index_file(self.selected_recording_path))
+        self.language_action = menu.addAction("Transcribe / translate selected…")
+        self.language_action.triggered.connect(lambda: self._language_dialog(self.selected_recording_path))
+        menu.addSeparator()
         open_dir = QAction("Open source directory", self)
         open_dir.triggered.connect(self._open_source_directory)
         menu.addAction(open_dir)
         open_results = QAction("Open analysis directory", self)
         open_results.triggered.connect(self._open_analysis_directory)
         menu.addAction(open_results)
+        add_inspection_menu(self)
 
         root = QWidget(self)
         root_layout = QHBoxLayout(root)
+        root_layout.setContentsMargins(12, 8, 12, 6)
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.library_splitter = splitter
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(9)
         root_layout.addWidget(splitter)
         self.setCentralWidget(root)
 
         left = QWidget()
+        left.setObjectName("libraryPane")
         left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(14, 12, 14, 12)
+        left_layout.setSpacing(8)
         header = QHBoxLayout()
-        header.addWidget(QLabel("Indexed media"))
+        library_title = QLabel("Recording library")
+        library_title.setObjectName("paneTitle")
+        header.addWidget(library_title)
         header.addStretch(1)
         self.refresh_button = QPushButton("Refresh")
+        self.refresh_button.setIcon(self.style().standardIcon(QStyle.SP_BrowserReload))
         self.refresh_button.clicked.connect(lambda: self._refresh_catalog(force=True))
         header.addWidget(self.refresh_button)
         left_layout.addLayout(header)
 
         intake_row = QHBoxLayout()
-        self.add_files_button = QPushButton("Add files")
+        self.add_files_button = QPushButton("Add files…")
         self.add_files_button.clicked.connect(self._add_files)
         intake_row.addWidget(self.add_files_button)
-        self.add_folder_button = QPushButton("Add folder")
+        self.add_folder_button = QPushButton("Add folder…")
         self.add_folder_button.clicked.connect(self._add_folder)
         intake_row.addWidget(self.add_folder_button)
-        self.index_now_button = QPushButton("Index now")
-        self.index_now_button.clicked.connect(self._index_now)
-        intake_row.addWidget(self.index_now_button)
+        self.organize_button = QPushButton("Organize selection…")
+        self.organize_button.clicked.connect(self._organize)
+        intake_row.addWidget(self.organize_button)
         left_layout.addLayout(intake_row)
-
-        self.intake_status = QLabel("Add files or a folder; SHA-256 prevents duplicate indexing.")
-        self.intake_status.setWordWrap(True)
-        left_layout.addWidget(self.intake_status)
-        self.catalog_label = QLabel("Catalog loading")
-        self.catalog_label.setWordWrap(True)
-        left_layout.addWidget(self.catalog_label)
-        filter_row = QHBoxLayout()
-        self.status_filter = QComboBox()
-        self.status_filter.addItems(["all", "failed", "processing", "queued", "complete", "new"])
-        self.status_filter.setToolTip("Show one processing state")
-        self.status_filter.currentTextChanged.connect(self._filter_media)
-        filter_row.addWidget(self.status_filter)
+        self.drop_hint = QLabel("Drop files or folders here to catalog or analyze")
+        self.drop_hint.setObjectName("dropHint")
+        self.drop_hint.setAlignment(Qt.AlignCenter)
+        left_layout.addWidget(self.drop_hint)
+        self.intake_status = QLabel()
+        self.intake_status.setMaximumWidth(670)
+        self.intake_status.setTextFormat(Qt.PlainText)
+        self.statusBar().addPermanentWidget(self.intake_status)
         self.media_search = QLineEdit()
-        self.media_search.setPlaceholderText("Filter filename or folder")
+        self.media_search.setPlaceholderText("Search filenames, paths, cases…")
+        self.media_search.addAction(QIcon.fromTheme("edit-find"), QLineEdit.LeadingPosition)
+        self.media_search.setObjectName("librarySearch")
         self.media_search.setClearButtonEnabled(True)
-        self.media_search.textChanged.connect(self._filter_media)
+        filter_row = QHBoxLayout()
         filter_row.addWidget(self.media_search, 1)
+        self.status_filter = QComboBox()
+        self.status_filter.addItems(["All statuses", "Failed", "Incomplete", "Queued", "Complete", "New",
+                                     "Library only", "Transcribed", "Vision analyzed", "AV reviewed"])
+        self.status_filter.currentIndexChanged.connect(self._filter_media)
+        filter_row.addWidget(self.status_filter)
         left_layout.addLayout(filter_row)
-        self.media_list = QListWidget()
+
+        filters = QGridLayout()
+        filters.setColumnStretch(1, 1)
+        filters.setColumnStretch(3, 1)
+        self.case_filter = QComboBox()
+        self.folder_filter = QComboBox()
+        for i, (name, box) in enumerate((("Case", self.case_filter), ("Folder", self.folder_filter))):
+            box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            box.setMinimumContentsLength(10)
+            filters.addWidget(QLabel(name), i, 0)
+            filters.addWidget(box, i, 1, 1, 3)
+            box.currentIndexChanged.connect(self._filter_media)
+        self.folder_filter.setEditable(True)
+        self.folder_filter.setInsertPolicy(QComboBox.NoInsert)
+        self.folder_filter.completer().setCompletionMode(QCompleter.PopupCompletion)
+        self.folder_filter.completer().setFilterMode(Qt.MatchContains)
+        self.folder_filter.setToolTip("Choose a folder or type part of its path to find it.")
+        self.from_date = self._date_control()
+        self.to_date = self._date_control()
+        for col, (name, box) in enumerate((("From", self.from_date), ("To", self.to_date))):
+            filters.addWidget(QLabel(name), 2, col * 2)
+            filters.addWidget(box, 2, col * 2 + 1)
+            box.dateChanged.connect(self._filter_media)
+        left_layout.addLayout(filters)
+
+        order = QHBoxLayout()
+        self.group_by = QComboBox()
+        self.group_by.addItems(GROUPS)
+        self.group_by.setAccessibleName("Group recordings by")
+        self.sort_by = QComboBox()
+        self.sort_by.addItems(HEADERS)
+        self.sort_by.setAccessibleName("Sort recordings by")
+        self.order_button = QPushButton("↓")
+        self.order_button.setFixedWidth(34)
+        self.order_button.setAccessibleName("Reverse sort order")
+        self.order_button.setToolTip("Descending · click to reverse")
+        for label, control in (("Group by", self.group_by), ("Sort by", self.sort_by)):
+            order.addWidget(QLabel(label))
+            order.addWidget(control, 1)
+        order.addWidget(self.order_button)
+        left_layout.addLayout(order)
+        summary = QHBoxLayout()
+        self.catalog_label = QLabel("Loading recordings…")
+        self.catalog_label.setObjectName("summary")
+        summary.addWidget(self.catalog_label, 1)
+        clear = QPushButton("Clear filters")
+        clear.clicked.connect(self._clear_filters)
+        summary.addWidget(clear)
+        left_layout.addLayout(summary)
+        self.model = LibraryModel(self)
+        self.media_list = QTableView()
+        self.media_list.setModel(self.model)
+        self.media_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.media_list.customContextMenuRequested.connect(self._record_context_menu)
+        copy_shortcut = QShortcut(QKeySequence.StandardKey.Copy, self.media_list)
+        copy_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        copy_shortcut.activated.connect(self._copy_selection)
+        menu_shortcut = QShortcut(QKeySequence("Shift+F10"), self.media_list)
+        menu_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        menu_shortcut.activated.connect(self._keyboard_file_menu)
+        self.media_list.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.media_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.media_list.setAlternatingRowColors(True)
-        self.media_list.itemDoubleClicked.connect(self._open_media_item)
-        self.media_list.itemActivated.connect(self._open_media_item)
-        left_layout.addWidget(self.media_list)
+        self.media_list.setWordWrap(False)
+        self.media_list.setShowGrid(False)
+        self.media_list.verticalHeader().hide()
+        self.media_list.verticalHeader().setDefaultSectionSize(29)
+        header_view = self.media_list.horizontalHeader()
+        header_view.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        header_view.setSectionResizeMode(QHeaderView.Interactive)
+        header_view.setSectionsClickable(True)
+        header_view.setSortIndicatorShown(True)
+        header_view.setSortIndicator(0, Qt.DescendingOrder)
+        header_view.sortIndicatorChanged.connect(self._sort_changed)
+        self.media_list.setSortingEnabled(True)
+        self.group_by.currentIndexChanged.connect(self._filter_media)
+        self.sort_by.currentIndexChanged.connect(lambda col: header_view.setSortIndicator(col, header_view.sortIndicatorOrder()))
+        self.order_button.clicked.connect(lambda: header_view.setSortIndicator(self.sort_column,
+            Qt.AscendingOrder if self.sort_descending else Qt.DescendingOrder))
+        for col, width in enumerate((102, 225, 75, 91, 72, 95, 150, 220, 100)):
+            self.media_list.setColumnWidth(col, width)
+        self.media_list.doubleClicked.connect(lambda index: self._open_record(self.model.record_at(index.row())))
+        self.media_list.selectionModel().selectionChanged.connect(self._update_actions)
+        left_layout.addWidget(self.media_list, 1)
+        self.play_selected = QPushButton("Play selected recording")
+        self.play_selected.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
+        self.play_selected.setObjectName("playSelected")
+        self.play_selected.clicked.connect(self._play_selected)
+        left_layout.addWidget(self.play_selected)
         splitter.addWidget(left)
+        self.library_pane = left
 
         center = QWidget()
+        center.setObjectName("playerPane")
         center_layout = QVBoxLayout(center)
-        self.playback_label = QLabel(
-            "Open an item to review it while local transcription and vision analysis continue."
-        )
+        self.player_layout = center_layout
+        center_layout.setContentsMargins(14, 12, 14, 12)
+        center_layout.setSpacing(8)
+        player_header = QHBoxLayout()
+        player_title = QLabel("Playback")
+        player_title.setObjectName("paneTitle")
+        player_header.addWidget(player_title)
+        player_header.addStretch()
+        self.header_widget = QWidget()
+        self.header_widget.setLayout(player_header)
+        player_header.setContentsMargins(0, 0, 0, 0)
+        center_layout.addWidget(self.header_widget)
+        self.playback_label = QLabel()
+        self.playback_label.setTextFormat(Qt.PlainText)
+        self.playback_label.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.playback_label.customContextMenuRequested.connect(self._playback_context_menu)
+        self.playback_label.setToolTip("Right-click the filename to add a tag, case or collection.")
         self.playback_label.setWordWrap(True)
+        self.playback_label.hide()
         center_layout.addWidget(self.playback_label)
-        action_row = QHBoxLayout()
-        self.open_source_button = QPushButton("Open source folder")
+        action_row = player_header
+        self.open_source_button = QPushButton("Source folder")
         self.open_source_button.clicked.connect(self._open_source_directory)
         action_row.addWidget(self.open_source_button)
-        self.open_analysis_button = QPushButton("Open analysis folder")
+        self.open_analysis_button = QPushButton("Analysis folder")
         self.open_analysis_button.clicked.connect(self._open_analysis_directory)
         action_row.addWidget(self.open_analysis_button)
         self.external_vlc_button = QPushButton("Open in VLC")
-        self.external_vlc_button.setToolTip("Open the current media with its generated SRT captions")
         self.external_vlc_button.clicked.connect(self._open_external_vlc)
         action_row.addWidget(self.external_vlc_button)
-        self.load_preview_button = QPushButton("Load finished AI preview")
-        self.load_preview_button.setEnabled(False)
-        self.load_preview_button.clicked.connect(self._load_finished_preview)
-        action_row.addWidget(self.load_preview_button)
-        action_row.addStretch(1)
-        center_layout.addLayout(action_row)
-        self.caption_label = QLabel("Captions: select an indexed item")
-        self.caption_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.caption_label.setWordWrap(True)
-        center_layout.addWidget(self.caption_label)
-        self.video_frame = QFrame()
-        self.video_frame.setFrameShape(QFrame.Shape.Box)
-        self.video_frame.setStyleSheet("background: black;")
-        self.video_frame.setMinimumSize(760, 430)
-        center_layout.addWidget(self.video_frame, 1)
+
+        self.video_frame = VideoCanvas()
+        self.video_frame.setMouseTracking(True)
+        self.captions = CaptionControls(self)
+        self.video_transport = ReviewVideo(self.video_frame, self, self.captions)
+        self.video_transport.media.tracksChanged.connect(self._embedded_tracks)
+        self.captions.changed.connect(self._show_captions)
+        self.captions.transcribe.connect(lambda: self._language_dialog(self.current_path))
+        self.video_frame.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.video_frame.customContextMenuRequested.connect(self._video_menu)
+        self.video_frame.edited.connect(self._update_video_tools)
+        self.video_frame.availabilityChanged.connect(self._update_video_tools)
+        self.editor = VideoEditor(self, self.video_frame, self.video_transport.media.activeVideoTrack)
+        self.stage = QStackedWidget()
+        self.stage.setObjectName("stage")
+        idle = QWidget()
+        idle.setObjectName("stageIdle")
+        idle_layout = QVBoxLayout(idle)
+        idle_layout.setAlignment(Qt.AlignCenter)
+        self.stage_icon = QLabel()
+        self.stage_icon.setAlignment(Qt.AlignCenter)
+        self.stage_icon.setPixmap(self.brand_icon.pixmap(80, 80))
+        self.stage_caption = QLabel("Select a recording to play")
+        self.stage_caption.setObjectName("stageCaption")
+        self.stage_caption.setTextFormat(Qt.PlainText)
+        self.stage_caption.setWordWrap(True)
+        self.stage_caption.setAlignment(Qt.AlignCenter)
+        self.stage_caption.setAlignment(Qt.AlignCenter)
+        idle_layout.addWidget(self.stage_icon)
+        idle_layout.addWidget(self.stage_caption)
+        self.stage.addWidget(idle)
+        self.stage.addWidget(self.video_frame)
+        self.photo_view = PhotoView()
+        self.stage.addWidget(self.photo_view)
+        self.review_splitter = ReviewSplitter(Qt.Vertical)
+        self.review_splitter.setHandleWidth(13)
+        self.review_splitter.setChildrenCollapsible(False)
+        center_layout.addWidget(self.review_splitter, 1)
+        top = QWidget()
+        playback = QVBoxLayout(top)
+        playback.setContentsMargins(0, 0, 0, 0)
+        playback.addWidget(self.stage, 1)
+        self.review_splitter.addWidget(top)
+        self.control_panel = QWidget()
+        panel_layout = QVBoxLayout(self.control_panel)
+        panel_layout.setContentsMargins(0, 0, 0, 0)
+        playback.addWidget(self.control_panel)
 
         controls = QHBoxLayout()
         self.play_button = QPushButton("Play")
+        self.play_button.setMinimumWidth(78)
         self.play_button.clicked.connect(self._toggle_play)
         controls.addWidget(self.play_button)
         self.stop_button = QPushButton("Stop")
-        self.stop_button.clicked.connect(self.player.stop)
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self._stop_playback)
         controls.addWidget(self.stop_button)
-        self.position = QSlider(Qt.Orientation.Horizontal)
-        self.position.setRange(0, 1000)
-        self.position.setToolTip("Drag to seek")
+        self.position = BookmarkTimeline(self)
+        self.position.jump.connect(self._jump_bookmark)
+        self.position.edit.connect(self._edit_bookmark)
         self.position.sliderPressed.connect(self._slider_pressed)
         self.position.sliderReleased.connect(self._slider_released)
-        controls.addWidget(self.position, 1)
+        panel_layout.addWidget(self.position)
+        self.pin_button = QToolButton()
+        self.pin_button.setObjectName("frameBookmark")
+        self.pin_button.setText("⚑  Bookmark")
+        self.pin_button.setToolTip("Bookmark the displayed frame (Ctrl+B). Use the arrow for saved bookmarks.")
+        self.pin_button.setPopupMode(QToolButton.MenuButtonPopup)
+        self.pin_button.clicked.connect(self._bookmark_frame)
+        self.pin_menu = QMenu(self.pin_button)
+        self.pin_menu.aboutToShow.connect(self._populate_bookmark_menu)
+        self.pin_button.setMenu(self.pin_menu)
+        self.pin_button.setEnabled(False)
+        controls.addWidget(self.pin_button)
+        self.fit_button = QPushButton()
+        self.fit_button.setToolTip("Fit the entire frame without resetting other edits")
+        self.fit_button.clicked.connect(lambda: self.video_frame.set_edits(
+            self.video_frame.edits.viewport(1, .5, .5)))
+        self.fit_button.hide()
+        controls.addWidget(self.fit_button)
+        controls.addStretch()
         self.time_label = QLabel("00:00:00 / 00:00:00")
         controls.addWidget(self.time_label)
         self.rate = QComboBox()
@@ -432,262 +642,1102 @@ class OphanimAVPlayer(QMainWindow):
         self.rate.setCurrentText("1.0x")
         self.rate.currentIndexChanged.connect(self._set_rate)
         controls.addWidget(self.rate)
-        self.use_preview = QCheckBox("Show AI boxes and motion")
-        self.use_preview.setChecked(True)
+        self.use_preview = QCheckBox("Show annotated preview")
+        self.use_preview.setChecked(False)
         self.use_preview.setToolTip("Toggle between source media and annotated AI preview")
         self.use_preview.toggled.connect(self._reload_current_at_same_time)
-        controls.addWidget(self.use_preview)
-        self.auto_load_preview = QCheckBox("Switch when preview finishes")
-        self.auto_load_preview.setChecked(False)
-        self.auto_load_preview.setToolTip(
-            "Off by default so background processing never interrupts current playback"
-        )
-        controls.addWidget(self.auto_load_preview)
+        options = QHBoxLayout()
+        options.addWidget(self.use_preview)
         self.auto_skip = QCheckBox("Auto-skip inactive")
         self.auto_skip.setToolTip("Skip directly to the next review interval")
-        controls.addWidget(self.auto_skip)
-        center_layout.addLayout(controls)
+        options.addWidget(self.auto_skip)
+        options.addStretch()
+        options.addWidget(self.captions)
+        self.full_button = QPushButton("Full screen")
+        self.full_button.setToolTip("Full screen (F11 or double-click the video). Press Esc to return.")
+        self.full_button.clicked.connect(self._toggle_fullscreen)
+        options.addWidget(self.full_button)
+        panel_layout.addLayout(controls)
+        panel_layout.addLayout(options)
         splitter.addWidget(center)
 
         right = QWidget()
         right_layout = QVBoxLayout(right)
-        self.analysis_tabs = QTabWidget()
-        right_layout.addWidget(self.analysis_tabs)
 
-        transcript_tab = QWidget()
-        transcript_layout = QVBoxLayout(transcript_tab)
         search_row = QHBoxLayout()
         self.transcript_search = QLineEdit()
-        self.transcript_search.setPlaceholderText("Search indexed transcript")
+        self.transcript_search.setPlaceholderText("Search transcript")
         self.transcript_search.setClearButtonEnabled(True)
         self.transcript_search.returnPressed.connect(self._find_transcript)
         search_row.addWidget(self.transcript_search)
+        self.word_seek = QCheckBox("Word links")
+        self.word_seek.setChecked(True)
+        self.word_seek.setToolTip("Show clickable time links for individual words")
+        self.word_seek.toggled.connect(lambda: self._render_page(self.transcript_page))
+        search_row.addWidget(self.word_seek)
         self.find_button = QPushButton("Find")
         self.find_button.clicked.connect(self._find_transcript)
         search_row.addWidget(self.find_button)
-        transcript_layout.addLayout(search_row)
-        self.word_seek = QCheckBox("Word-level links; slower on very long transcripts")
-        self.word_seek.setChecked(False)
-        self.word_seek.toggled.connect(self._reload_transcript)
-        transcript_layout.addWidget(self.word_seek)
+        self.language_button = QPushButton("Transcribe / translate…")
+        self.language_button.clicked.connect(lambda: self._language_dialog(self.current_path))
+        search_row.addWidget(self.language_button)
+        self.speaker_button = QPushButton("Confirm speakers…")
+        self.speaker_button.setToolTip("Estimate voices locally, listen to examples and confirm individual passages")
+        self.speaker_button.setEnabled(False)
+        self.speaker_button.clicked.connect(self._confirm_speakers)
+        search_row.addWidget(self.speaker_button)
+        right_layout.addLayout(search_row)
+
         self.transcript_view = QTextBrowser()
         self.transcript_view.setOpenLinks(False)
         self.transcript_view.anchorClicked.connect(self._seek_from_anchor)
-        transcript_layout.addWidget(self.transcript_view)
-        self.analysis_tabs.addTab(transcript_tab, "Transcript")
+        right_layout.addWidget(self.transcript_view)
+        self.empty_transcript = QWidget()
+        empty_layout = QVBoxLayout(self.empty_transcript)
+        self.empty_message = QLabel()
+        self.empty_message.setWordWrap(True)
+        self.empty_message.setTextFormat(Qt.PlainText)
+        empty_layout.addWidget(self.empty_message)
+        self.retry_transcript = QPushButton("Retry transcription now")
+        self.retry_transcript.setObjectName("retryTranscript")
+        self.retry_transcript.setToolTip("Transcribe the open recording locally on CPU")
+        self.retry_transcript.clicked.connect(lambda: self._index_file(self.current_path, retry_empty=True))
+        empty_layout.addWidget(self.retry_transcript, 0, Qt.AlignLeft)
+        empty_layout.addStretch()
+        right_layout.addWidget(self.empty_transcript, 1)
+        self.empty_transcript.hide()
+        self.transcript_nav = QWidget()
+        nav = QHBoxLayout(self.transcript_nav)
+        nav.setContentsMargins(0, 0, 0, 0)
+        self.prev_page = QPushButton("Previous")
+        self.next_page = QPushButton("Next")
+        self.page_label = QLabel()
+        for widget in (self.prev_page, self.page_label, self.next_page):
+            nav.addWidget(widget)
+        self.prev_page.clicked.connect(lambda: self._render_page(self.transcript_page - 1))
+        self.next_page.clicked.connect(lambda: self._render_page(self.transcript_page + 1))
+        right_layout.addWidget(self.transcript_nav)
+        self.transcript_nav.hide()
 
-        event_tab = QWidget()
-        event_layout = QVBoxLayout(event_tab)
         event_header = QHBoxLayout()
+        event_header.addWidget(QLabel("Event type"))
         self.event_filter = QComboBox()
-        self.event_filter.addItems(["all", "object", "motion", "speech", "scene"])
-        self.event_filter.currentTextChanged.connect(self._apply_event_filter)
+        self.event_filter.addItems(["all", "bookmark", "object", "motion", "speech", "scene"])
+
         event_header.addWidget(self.event_filter)
         self.event_search = QLineEdit()
-        self.event_search.setPlaceholderText("Filter labels, tracks, or metadata")
+        self.event_search.setPlaceholderText("Search events, notes and tracks")
         self.event_search.setClearButtonEnabled(True)
-        self.event_search.textChanged.connect(self._queue_event_refresh)
         event_header.addWidget(self.event_search, 1)
-        event_layout.addLayout(event_header)
-        self.event_summary_label = QLabel("Select media to load analysis events")
-        self.event_summary_label.setWordWrap(True)
-        event_layout.addWidget(self.event_summary_label)
-        self.event_list = QListWidget()
-        self.event_list.itemClicked.connect(self._seek_from_item)
-        self.event_list.itemActivated.connect(self._seek_from_item)
-        event_layout.addWidget(self.event_list)
-        self.analysis_tabs.addTab(event_tab, "Events")
-
-        output_tab = QWidget()
-        output_layout = QVBoxLayout(output_tab)
-        output_layout.addWidget(QLabel("Generated local files; double-click to open"))
-        self.output_list = QListWidget()
-        self.output_list.itemDoubleClicked.connect(self._open_output_item)
-        self.output_list.itemActivated.connect(self._open_output_item)
-        output_layout.addWidget(self.output_list)
-        output_actions = QHBoxLayout()
+        self.event_summary_label = QLabel()
+        event_header.addWidget(self.event_summary_label)
+        events_tab = QWidget()
+        events_layout = QVBoxLayout(events_tab)
+        events_layout.addLayout(event_header)
+        self.detection_summary = QLabel()
+        self.detection_summary.setWordWrap(True)
+        self.detection_summary.hide()
+        events_layout.addWidget(self.detection_summary)
+        self.event_list = QListView()
+        self.events = EventModel(self)
+        self.event_list.setModel(self.events)
+        self.event_list.setUniformItemSizes(True)
+        self.event_search_timer = QTimer(self, singleShot=True, interval=240)
+        self.event_search_timer.timeout.connect(self._reload_events)
+        self.event_search.textChanged.connect(lambda: self.event_search_timer.start())
+        self.event_filter.currentTextChanged.connect(self._reload_events)
+        self.event_list.clicked.connect(self._seek_from_item)
+        self.event_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.event_list.customContextMenuRequested.connect(self._event_context_menu)
+        events_layout.addWidget(self.event_list)
+        self.details = QTabWidget()
+        self.details.addTab(right, "Transcript")
+        self.details.addTab(events_tab, "Analysis events")
+        files = QWidget()
+        file_layout = QVBoxLayout(files)
+        file_actions = QHBoxLayout()
         self.copy_caption_button = QPushButton("Copy SRT path")
         self.copy_caption_button.clicked.connect(self._copy_caption_path)
-        output_actions.addWidget(self.copy_caption_button)
-        self.open_caption_dir_button = QPushButton("Open caption folder")
-        self.open_caption_dir_button.clicked.connect(self._open_caption_directory)
-        output_actions.addWidget(self.open_caption_dir_button)
-        output_layout.addLayout(output_actions)
-        self.analysis_tabs.addTab(output_tab, "Files")
-        splitter.addWidget(right)
+        self.load_preview_button = QPushButton("Load finished AI preview")
+        self.load_preview_button.clicked.connect(self._load_finished_preview)
+        self.auto_load_preview = QCheckBox("Switch when preview finishes")
+        for widget in (self.copy_caption_button, self.load_preview_button, self.auto_load_preview):
+            file_actions.addWidget(widget)
+        self.output_list = QListWidget()
+        self.output_list.itemDoubleClicked.connect(self._open_output_item)
+        file_layout.addLayout(file_actions)
+        file_layout.addWidget(self.output_list)
+        self.details.addTab(files, "Files")
+        self.details.currentChanged.connect(self._load_detail_tab)
+        self.details.setMinimumHeight(120)
+        self.review_splitter.addWidget(self.details)
+        self.review_splitter.setSizes([520, 285])
+        saved_split = self.settings.value("reviewSplitter")
+        if saved_split:
+            self.review_splitter.restoreState(saved_split)
 
-        splitter.setSizes([320, 980, 520])
+        splitter.setSizes([645, 785])
 
     def _apply_theme(self) -> None:
-        self.setStyleSheet(
-            """
-            QMainWindow, QWidget {
-                background-color: #10141c;
-                color: #dde7f2;
+        font = QFont("Inter")
+        font.setPointSizeF(10)
+        self.setFont(font)
+        palette = self.palette()
+        for role, color in ((QPalette.Window, "#101922"), (QPalette.WindowText, "#e8f0f6"),
+                            (QPalette.Base, "#101922"), (QPalette.AlternateBase, "#15212c"),
+                            (QPalette.Text, "#e0eaf2"), (QPalette.Button, "#223343"),
+                            (QPalette.ButtonText, "#dfeaf2"), (QPalette.Highlight, "#235875"),
+                            (QPalette.HighlightedText, "#ffffff"), (QPalette.PlaceholderText, "#a1b1c1")):
+            palette.setColor(role, QColor(color))
+        self.setPalette(palette)
+        self.setStyleSheet("""
+            QMainWindow, QMenuBar, QStatusBar { background: #0b1219; color: #bccbd8; }
+            QDialog, QMenu { background: #141f29; color: #e0eaf2; }
+            QMenu::item:selected { background: #235875; }
+            QMenu::item:disabled { color: #8999a8; }
+            QLabel, QCheckBox { color: #d4e1ec; }
+            QPlainTextEdit { color: #e0eaf2; background: #101922; border: 1px solid #394d5c; }
+            QWidget#libraryPane, QWidget#playerPane {
+                background: #141f29; border: 1px solid #30414f; border-radius: 10px;
             }
-            QMenuBar, QMenu {
-                background-color: #0c1118;
-                color: #dde7f2;
+            QLabel#dropHint { border: 1px dashed #527080; border-radius: 5px; color: #bfd5dd; padding: 5px; }
+            QLabel#dropHint[hover="true"] { background: #24414b; border-color: #85d7de; }
+            QLabel#paneTitle { font-size: 20px; font-weight: 650; color: #f2f7fa; }
+            QLabel#summary, QLabel#stageCaption { color: #afc1cf; }
+            QWidget#stageIdle, QStackedWidget#stage {
+                background: #090f16; border-radius: 7px;
             }
-            QListWidget, QTextBrowser, QLineEdit, QComboBox, QSlider, QFrame {
-                background-color: #171d28;
-                color: #dde7f2;
-                border: 1px solid #2e3a4f;
-                border-radius: 6px;
+            QTableView, QListView, QTextBrowser {
+                background: #101922; alternate-background-color: #14202b;
+                color: #e0eaf2; border: 1px solid #30414f; border-radius: 4px;
+                selection-background-color: #235875; selection-color: white;
             }
-            QPushButton {
-                background-color: #2c4468;
-                color: #f3f7ff;
-                border: 1px solid #3c5f8d;
-                border-radius: 6px;
-                padding: 5px 10px;
+            QHeaderView::section {
+                background: #1c2b37; color: #bfceda; border: none;
+                border-bottom: 1px solid #344959; padding: 5px;
             }
-            QPushButton:hover {
-                background-color: #355781;
+            QLineEdit, QComboBox, QDateEdit {
+                color: #eff5fa; background: #0f1821; border: 1px solid #394d5c;
+                border-radius: 5px; padding: 4px;
             }
-            QPushButton:disabled {
-                background-color: #263142;
-                color: #8f9aa8;
-            }
-            QCheckBox {
-                spacing: 6px;
-            }
-            """
-        )
+            QComboBox QLineEdit { border: none; padding: 0; }
+            QLineEdit#librarySearch { padding: 7px; }
+            QPushButton { background: #223343; color: #e5eff6; border: 1px solid #405363;
+                border-radius: 5px; padding: 5px 10px; }
+            QPushButton:hover { background: #2d4354; }
+            QPushButton:pressed { background: #182733; }
+            QPushButton#captions:checked { color: #0b2730; background: #85d7de; font-weight: 700; }
+            QToolButton#captionChoice { color: #d4e1ec; border: 1px solid #405363; background: #223343;
+                padding: 5px 16px 5px 8px; border-radius: 5px; }
+            QToolButton#captionChoice:disabled { color: #8999a8; }
+            QToolButton#frameBookmark { background: #332c1b; color: #ffd05a;
+                border: 1px solid #826733; border-radius: 5px; padding: 5px 20px 5px 9px; }
+            QToolButton#frameBookmark:hover { background: #493a1d; }
+            QToolButton#frameBookmark:disabled { background: #1b2731; color: #8999a8; border-color: #344654; }
+            QPushButton#retryTranscript:enabled { background: #287649; border-color: #409761; color: white; }
+            QPushButton#retryTranscript:hover:enabled { background: #308854; }
+            QPushButton#playSelected:enabled { background: #85d7de; color: #0b2730;
+                border-color: #85d7de; font-weight: 650; }
+            QPushButton:disabled { background: #1b2731; color: #8999a8; border-color: #2d3b47; }
+            QPushButton:focus, QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QTableView:focus {
+                border: 1px solid #76cbd6; }
+            QTabWidget::pane { border: 1px solid #344654; background: #131f29; }
+            QTabBar::tab { padding: 6px 12px; color: #b1c2cf; background: #192630; }
+            QTabBar::tab:selected { color: #f0f7fa; border-bottom: 2px solid #85d7de; }
+            QSlider::groove:horizontal { height: 4px; background: #364b5a; border-radius: 2px; }
+            QSlider::sub-page:horizontal { background: #79c7d2; }
+            QSlider::handle:horizontal { width: 12px; margin: -4px 0; border-radius: 6px; background: #ceedf0; }
+            QSplitter::handle { background: #0b1219; }
+            QCheckBox { spacing: 5px; }
+        """)
 
     def _bind_shortcuts(self) -> None:
-        QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self._toggle_play)
+        QShortcut(QKeySequence("F11"), self, activated=self._toggle_fullscreen)
+        QShortcut(QKeySequence("Esc"), self, activated=self._leave_fullscreen)
+        QShortcut(QKeySequence("Ctrl+B"), self, activated=self._bookmark_frame)
+        play_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self.media_list, activated=self._toggle_play)
+        play_shortcut.setContext(Qt.WidgetShortcut)
         QShortcut(
             QKeySequence("Ctrl+F"),
             self,
-            activated=lambda: self.transcript_search.setFocus(Qt.FocusReason.ShortcutFocusReason),
+            activated=self._focus_transcript,
         )
 
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self._attach_video_output()
+    def _focus_transcript(self):
+        self._leave_fullscreen()
+        self.details.setCurrentIndex(0)
+        self.transcript_search.setFocus(Qt.ShortcutFocusReason)
 
-    def _attach_video_output(self) -> None:
-        window_id = int(self.video_frame.winId())
-        if sys.platform.startswith("linux"):
-            self.player.set_xwindow(window_id)
-        elif sys.platform == "win32":
-            self.player.set_hwnd(window_id)
-        elif sys.platform == "darwin":
-            self.player.set_nsobject(window_id)
-
-    def _catalog_signature(self) -> tuple:
-        rows = self.conn.execute(
-            "SELECT status, COUNT(*), MAX(indexed_at) FROM media GROUP BY status ORDER BY status"
-        ).fetchall()
-        return tuple(tuple(row) for row in rows)
-
-    def _refresh_catalog(self, force: bool = False) -> None:
-        try:
-            signature = self._catalog_signature()
-            registry_stat = self.registry_path.stat().st_mtime_ns if self.registry_path.is_file() else 0
-            signature = signature + (("registry", registry_stat),)
-        except (sqlite3.Error, OSError):
+    def _toggle_fullscreen(self):
+        if self.fullscreen_state is not None:
+            self._leave_fullscreen()
             return
-        if not force and signature == self.last_catalog_signature:
+        if not self.current_path:
+            return
+        self.fullscreen_state = (self.windowState(), self.library_splitter.saveState(),
+                                 self.review_splitter.saveState())
+        for widget in (self.library_pane, self.header_widget, self.playback_label, self.details,
+                       self.menuBar(), self.statusBar()):
+            widget.hide()
+        self.centralWidget().layout().setContentsMargins(0, 0, 0, 0)
+        self.player_layout.setContentsMargins(0, 0, 0, 0)
+        self.full_button.setText("Exit full screen")
+        self.showFullScreen()
+        self.stage.setFocus()
+        self._reveal_controls()
+
+    def _leave_fullscreen(self):
+        if self.fullscreen_state is None:
+            return
+        state, library, review = self.fullscreen_state
+        self.fullscreen_state = None
+        self.controls_timer.stop()
+        self.setWindowState(state)
+        for widget in (self.library_pane, self.header_widget, self.playback_label, self.details,
+                       self.menuBar(), self.statusBar(), self.control_panel):
+            widget.show()
+        self.centralWidget().layout().setContentsMargins(12, 8, 12, 6)
+        self.player_layout.setContentsMargins(14, 12, 14, 12)
+        self.full_button.setText("Full screen")
+        self.library_splitter.restoreState(library)
+        self.review_splitter.restoreState(review)
+
+    def _reveal_controls(self):
+        if self.fullscreen_state is not None:
+            self.control_panel.show()
+            self.controls_timer.start()
+
+    def _hide_fullscreen_controls(self):
+        if self.fullscreen_state is None:
+            return
+        if self.seeking or self.control_panel.underMouse() or QApplication.activePopupWidget():
+            self.controls_timer.start()
+        elif self.player is self.video_transport and self.player.is_playing():
+            self.control_panel.hide()
+
+    def _embedded_tracks(self):
+        if self.video_transport.media.subtitleTracks():
+            self.captions.add_embedded()
+
+    def _show_captions(self):
+        if self.player is self.video_transport:
+            media = self.video_transport.media
+            active = self.captions.current == "embedded" and self.captions.button.isChecked()
+            track = 0 if active else -1
+            if media.activeSubtitleTrack() != track:
+                media.setActiveSubtitleTrack(track)
+            self.video_transport.update_caption(media.position())
+        elif self.current_path and self.stage.currentIndex() == 0:
+            self.stage_caption.setText(self.captions.at(self.player.get_time()) or "Audio recording")
+
+    def _reset_captions(self, preferred=None):
+        embedded = self.player is self.video_transport and bool(self.video_transport.media.subtitleTracks())
+        rows = []
+        if self.current_media_id is not None:
+            try:
+                use_catalog = not (self.current_work_dir / "transcript.srt").stat().st_size
+            except OSError:
+                use_catalog = True
+            if use_catalog:
+                rows = self.conn.execute("""
+                    SELECT start, end, text FROM transcript WHERE media_id=? ORDER BY start, id
+                """, (self.current_media_id,)).fetchall()
+        self.captions.reset(self.current_path, self.current_work_dir, preferred, embedded=embedded, catalog=rows)
+
+    def _start_media(self, path, audio_only):
+        self.audio_player.stop()
+        self.video_transport.detach()
+        self.editor.set_source(None if audio_only else path)
+        self._set_stage(audio_only)
+        self._set_review_source(video=not audio_only, audio=True)
+        if audio_only:
+            self.player = self.audio_player
+            media = self.vlc_instance.media_new_path(str(path))
+            media.add_option(":no-video")
+            self.audio_player.set_media(media)
+            media.release()
+        else:
+            self.player = self.video_transport
+            self.video_transport.open(path)
+        self._reset_captions()
+        self._set_rate()
+        self.player.play()
+
+    def _set_review_source(self, *, video=False, audio=False):
+        self.speaker_key = None
+        self.position.set_duration(0)
+        if audio:
+            try:
+                self.speaker_key = source_key(self.current_path)
+            except OSError as error:
+                self.statusBar().showMessage(str(error), 6000)
+        self.speaker_button.setEnabled(bool(self.speaker_key))
+        self.bookmark_key = self.speaker_key if video else None
+        self._reload_bookmarks()
+        self._update_video_tools()
+
+    def _confirm_speakers(self):
+        if not self.speaker_key:
+            return
+        if self.player.is_playing():
+            self.player.pause()
+        try:
+            if source_key(self.current_path) != self.speaker_key:
+                raise ValueError("The recording changed. Reopen it before reviewing speakers.")
+            confirm_speakers(self, self.current_path, self.conn, self.current_media_id)
+            self._speaker_labels()
+            self._render_page(self.transcript_page)
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as error:
+            QMessageBox.warning(self, "Could not review speakers", str(error))
+
+    def _speaker_labels(self):
+        self.speaker_labels = {}
+        if self.speaker_key and self.transcript_segments:
+            review = load_review(self.conn, self.speaker_key)
+            if review:
+                self.speaker_labels = review.transcript_labels(self.transcript_segments)
+
+    def _reload_bookmarks(self, refresh=False):
+        marks = load_bookmarks(self.conn, self.bookmark_key) if self.bookmark_key else []
+        if marks == self.bookmarks:
+            return
+        self.bookmarks = marks
+        self.position.set_bookmarks(marks)
+        self.loaded_tabs.discard(1)
+        if refresh and self.details.currentIndex() == 1:
+            self._load_detail_tab(1)
+
+    def _update_video_tools(self):
+        available = bool(self.bookmark_key and self.video_transport.frame_us is not None
+                         and not self.video_frame.image.isNull())
+        self.pin_button.setEnabled(available)
+        zoom = self.video_frame.edits.zoom
+        self.fit_button.setVisible(available and zoom > 1)
+        self.fit_button.setText(f"{zoom:.2f}× · Fit")
+
+    def _populate_bookmark_menu(self):
+        self._reload_bookmarks(refresh=True)
+        self._bookmark_actions(self.pin_menu)
+
+    def _bookmark_actions(self, menu):
+        menu.clear()
+        if not self.bookmarks:
+            menu.addAction("No bookmarks yet").setEnabled(False)
+        for mark in self.bookmarks:
+            actions = menu.addMenu(mark.summary.replace("&", "&&"))
+            actions.setToolTip(mark.tooltip)
+            actions.addAction("Jump to frame", lambda checked=False, m=mark: self._jump_bookmark(m))
+            actions.addAction("Edit bookmark…", lambda checked=False, m=mark: self._edit_bookmark(m))
+
+    def _video_menu(self, position):
+        if not self.pin_button.isEnabled():
+            return
+        playing = self.player.is_playing()
+        position_us = self.video_transport.frame_us
+        self.player.pause()
+        menu = QMenu(self)
+        pin = menu.addAction("Bookmark this frame…    Ctrl+B")
+        self._bookmark_actions(menu.addMenu("Saved bookmarks"))
+        fit = menu.addAction("Fit video")
+        fit.setEnabled(self.video_frame.edits.zoom > 1)
+        chosen = menu.exec(self.video_frame.mapToGlobal(position))
+        if chosen == pin:
+            self._bookmark_at(position_us)
+        elif chosen == fit:
+            self.fit_button.click()
+        if playing and (not chosen or chosen == fit):
+            self._resume_playback()
+        menu.deleteLater()
+
+    def _event_context_menu(self, position):
+        mark = self.event_list.indexAt(position).data(BOOKMARK_ROLE)
+        if mark:
+            self._edit_bookmark(mark)
+
+    def _bookmark_frame(self):
+        if self.pin_button.isEnabled():
+            self._bookmark_at(self.video_transport.frame_us)
+
+    def _bookmark_at(self, position_us):
+        self.player.pause()
+        self._reload_bookmarks(refresh=True)
+        existing = next((m for m in self.bookmarks if m.position_us == position_us), None)
+        self._edit_bookmark(existing, position_us)
+
+    def _edit_bookmark(self, mark, position_us=None):
+        if not self.bookmark_key:
+            return
+        self.player.pause()
+        key = self.bookmark_key
+        if mark:
+            position_us = mark.position_us
+        dialog = BookmarkDialog(self, self.current_path, position_us, mark)
+        try:
+            if dialog.exec() != QDialog.Accepted:
+                return
+            if source_key(self.current_path) != key:
+                raise ValueError("The recording changed. Reopen it before adding bookmarks.")
+            if dialog.remove:
+                delete_bookmark(self.conn, key, mark)
+            else:
+                save_bookmark(self.conn, key, position_us, dialog.title.currentText(),
+                              dialog.note.toPlainText(), dialog.in_events.isChecked(), previous=mark)
+            self.statusBar().showMessage("Bookmark deleted" if dialog.remove else "Bookmark saved", 3500)
+        except (sqlite3.Error, OSError, ValueError) as error:
+            QMessageBox.warning(self, "Could not change bookmark", str(error))
+        finally:
+            dialog.deleteLater()
+            self._reload_bookmarks(refresh=True)
+
+    def _jump_bookmark(self, mark):
+        if self.bookmark_key and mark in self.bookmarks:
+            self.player.pause()
+            # Seek inside the frame. At an exact millisecond boundary Qt can
+            # return the previous frame whose end time equals the requested time.
+            self.player.set_time(mark.position_us // 1000 + 1)
+            self.last_tick = None
+            self._tick()
+            self.statusBar().showMessage(mark.summary, 5000)
+
+    @staticmethod
+    def _date_control():
+        box = QDateEdit()
+        box.setCalendarPopup(True)
+        box.setDisplayFormat("yyyy-MM-dd")
+        box.setMinimumDate(QDate(1752, 9, 14))
+        box.setSpecialValueText("Any date")
+        box.setDate(box.minimumDate())
+        today = QDate.currentDate()
+        box.calendarWidget().setCurrentPage(today.year(), today.month())
+        return box
+
+    def _refresh_catalog(self, force=False):
+        self._check_preview()
+        try:
+            stamp = self.registry_path.stat().st_mtime_ns if self.registry_path.exists() else 0
+            signature = (self.conn.execute("PRAGMA data_version").fetchone()[0], stamp)
+            if not force and signature == self.last_catalog_signature:
+                return
+        except (sqlite3.Error, OSError) as error:
+            self.intake_status.setText(f"Could not read the library: {error}")
+            return
+        if self.catalog_reader is not None:
+            self.reload_pending = True
             return
         self.last_catalog_signature = signature
-        current_id = self.current_media_id
-        self.media_list.setUpdatesEnabled(False)
-        self.media_list.clear()
-        rows = self.conn.execute(
-            """
-            SELECT id, source_path, status, duration, error, work_dir
-            FROM media
-            ORDER BY CASE status
-                WHEN 'failed' THEN 0 WHEN 'processing' THEN 1 WHEN 'new' THEN 2
-                WHEN 'complete' THEN 3 ELSE 4 END, source_path
-            """
-        ).fetchall()
-        counts: dict[str, int] = {}
-        selected_item = None
-        catalog_paths: set[str] = set()
-        catalog_hashes: set[str] = set()
-        hash_rows = self.conn.execute("SELECT source_path, sha256 FROM media").fetchall()
-        for hash_row in hash_rows:
-            try:
-                catalog_paths.add(str(Path(hash_row["source_path"]).expanduser().resolve()))
-            except Exception:
-                catalog_paths.add(str(hash_row["source_path"]))
-            if hash_row["sha256"]:
-                catalog_hashes.add(str(hash_row["sha256"]))
+        self.catalog_reader = CatalogReader(self.db_path.resolve(), self.registry_path, self)
+        self.catalog_reader.finished.connect(self._catalog_loaded)
+        self.catalog_reader.start()
 
-        for row in rows:
-            status = str(row["status"])
-            counts[status] = counts.get(status, 0) + 1
-            path = Path(row["source_path"])
-            duration = format_time(float(row["duration"] or 0.0))
-            item = QListWidgetItem(f"[{status}] {path.name} {duration} {path.parent}")
-            item.setData(MEDIA_ROLE, int(row["id"]))
-            item.setData(STATUS_ROLE, status)
-            item.setToolTip(str(row["error"] or path))
-            widget = MediaRowWidget(status, path.name, str(path.parent), duration)
-            item.setSizeHint(widget.sizeHint())
-            self.media_list.addItem(item)
-            self.media_list.setItemWidget(item, widget)
-            if current_id == int(row["id"]):
-                selected_item = item
+    def _catalog_loaded(self):
+        if self.closing:
+            return
+        reader = self.catalog_reader
+        self.catalog_reader = None
+        reader.deleteLater()
+        if reader.error:
+            self.last_catalog_signature = None
+            self.intake_status.setText(f"Could not read the library: {reader.error}")
+        else:
+            self.catalog_ready = True
+            self._reload_bookmarks(refresh=True)
+            self.records, folders, labels, warning = reader.snapshot
+            self._sort_records()
+            self._set_filter_choices(folders, labels)
+            if self.pending_selection is not None:
+                path = str(self.pending_selection)
+                self.media_search.setText(path)
+                self._filter_media()
+                for i, record in enumerate(self.model.rows):
+                    if self.model.record_at(i) and record.path == path:
+                        self.media_list.selectRow(i)
+                        self.media_list.scrollTo(self.model.index(i, 0))
+                        break
+                self.pending_selection = None
+            else:
+                self._filter_media()
+            if warning:
+                self.intake_status.setText(f"Could not read older intake entries: {warning}")
+            self._set_import_controls(self.import_worker is None)
+            if self.current_media_id is not None:
+                updated = self.conn.execute("SELECT status FROM media WHERE id=?", (self.current_media_id,)).fetchone()
+                if updated and updated[0] != self.current_status:
+                    self.refresh_open_after_job = True
+            if self.refresh_open_after_job and self.catalog_reader is None and not self.reload_pending:
+                self.refresh_open_after_job = False
+                record = next((r for r in self.records if r.path == str(self.current_path)), None)
+                if record and record.media_id is not None:
+                    row = self.conn.execute("SELECT * FROM media WHERE id=?", (record.media_id,)).fetchone()
+                    if row:
+                        self.current_media_id = record.media_id
+                        self.current_work_dir = Path(row["work_dir"])
+                        self.current_status, self.current_error = row["status"], row["error"] or ""
+                        self._reset_details()
+                        if self.current_path.suffix.lower() in IMAGE_EXTENSIONS:
+                            self._show_photo(self.current_path)
+                        else:
+                            preferred = None
+                            if self.pending_subtitles and self.pending_subtitles[0] == self.current_path:
+                                preferred = self.pending_subtitles[1]
+                            self._reset_captions(preferred)
+                            self._load_detail_tab(self.details.currentIndex())
+                        self._update_actions()
+                self.pending_subtitles = None
+        if self.reload_pending:
+            self.reload_pending = False
+            self._refresh_catalog(force=True)
 
-        for entry in load_registry(self.registry_path):
-            raw_path = str(entry.get("path") or "")
-            if not raw_path:
-                continue
-            try:
-                path = Path(raw_path).expanduser().resolve()
-            except Exception:
-                path = Path(raw_path)
-            digest = str(entry.get("sha256") or "")
-            if str(path) in catalog_paths or (digest and digest in catalog_hashes):
-                continue
-            counts["queued"] = counts.get("queued", 0) + 1
-            item = QListWidgetItem(f"[queued] {path.name} {path.parent}")
-            item.setData(MEDIA_ROLE, None)
-            item.setData(STATUS_ROLE, "queued")
-            item.setToolTip(f"Queued for indexing\n{path}")
-            widget = MediaRowWidget("queued", path.name, str(path.parent), "waiting")
-            item.setSizeHint(widget.sizeHint())
-            self.media_list.addItem(item)
-            self.media_list.setItemWidget(item, widget)
+    def _set_filter_choices(self, folders, labels):
+        options = [("All cases and collections", ""), ("HRTO · label or path", "HRTO"),
+                   ("LTB · label or path", "LTB"), ("Without a label", "unassigned")]
+        for box, pairs in ((self.case_filter, options + [(tag, "label:" + tag) for tag in labels]),
+                           (self.folder_filter, [("All folders", "")] + [(f, f) for f in folders])):
+            current = box.currentData()
+            box.blockSignals(True)
+            box.clear()
+            for name, value in pairs:
+                box.addItem(name, value)
+            box.setCurrentIndex(max(0, box.findData(current)))
+            box.blockSignals(False)
 
-        self.catalog_counts = counts
-        summary = []
-        for status in STATUS_ORDER:
-            count = counts.get(status, 0)
-            background, foreground = STATUS_STYLES.get(status, ("#455a64", "#ffffff"))
-            summary.append(
-                f"<span style='background:{background};color:{foreground};padding:2px 6px'>"
-                f"{status.upper()} {count}</span>"
-            )
-        self.catalog_label.setText(" &nbsp; ".join(summary) if counts else "No indexed media")
-        self.catalog_label.setTextFormat(Qt.TextFormat.RichText)
-        if selected_item is not None:
-            self.media_list.setCurrentItem(selected_item)
-            self._refresh_current_media_if_ready()
-        self.media_list.setUpdatesEnabled(True)
+    def _sort_changed(self, column, order):
+        self.sort_column = column
+        self.sort_descending = order == Qt.DescendingOrder
+        with QSignalBlocker(self.sort_by):
+            self.sort_by.setCurrentIndex(column)
+        self.order_button.setText("↓" if self.sort_descending else "↑")
+        self.order_button.setToolTip(("Descending" if self.sort_descending else "Ascending") + " · click to reverse")
+        self._sort_records()
         self._filter_media()
 
-    def _filter_media(self, _value: str = "") -> None:
-        query = self.media_search.text().casefold().strip()
-        selected_status = self.status_filter.currentText()
-        for index in range(self.media_list.count()):
-            item = self.media_list.item(index)
-            status = str(item.data(STATUS_ROLE) or "")
-            visible = (selected_status == "all" or status == selected_status)
-            visible = visible and query in item.text().casefold()
-            item.setHidden(not visible)
+    def _sort_records(self):
+        self.records = sort_recordings(self.records, self.sort_column, self.sort_descending)
+
+    def _filter_media(self, *_):
+        selected = {row.path for row in self._selected()}
+        words = self.media_search.text().casefold().split()
+        case = self.case_filter.currentData() or ""
+        folder = self.folder_filter.currentData() or ""
+        start, end = (box.date().toString(Qt.ISODate) if box.date() != box.minimumDate() else ""
+                      for box in (self.from_date, self.to_date))
+        self.search_timer.stop()
+        rows = self.records
+        if self.status_filter.currentIndex():
+            status = self.status_filter.currentText().casefold()
+            rows = [row for row in rows if row.status.casefold() == status]
+        if case in ("HRTO", "LTB"):
+            rows = [row for row in rows if case in row.tribunals]
+        elif case == "unassigned":
+            rows = [row for row in rows if not row.labels]
+        elif case.startswith("label:"):
+            tag = case[6:].strip().casefold()
+            rows = [row for row in rows if any(t.strip().casefold() == tag for t in row.labels)]
+        if folder:
+            rows = [row for row in rows if in_folder(row, folder)]
+        if start or end:
+            rows = [row for row in rows if row.day and row.day >= start and (not end or row.day <= end)]
+        for word in words:
+            rows = [row for row in rows if word in row.search]
+        self.model.show_rows(rows, self.group_by.currentText())
+        selection = self.media_list.selectionModel()
+        if selected:
+            ranges = QItemSelection()
+            first = None
+            for i in range(self.model.rowCount()):
+                row = self.model.record_at(i)
+                if row and row.path in selected:
+                    if first is None:
+                        first = i
+                elif first is not None:
+                    ranges.select(self.model.index(first, 0), self.model.index(i - 1, 0))
+                    first = None
+            if first is not None:
+                ranges.select(self.model.index(first, 0), self.model.index(self.model.rowCount() - 1, 0))
+            selection.select(ranges, selection.SelectionFlag.Select | selection.SelectionFlag.Rows)
+        self.catalog_label.setText("End date precedes start date" if start and end and end < start
+                                   else f"{len(rows):,} of {len(self.records):,} recordings")
+        if not rows and self.catalog_ready and not (start and end and end < start):
+            self.catalog_label.setText("No matching recordings" if self.records else "No recordings added")
+        self._update_actions()
+
+    def _clear_filters(self):
+        for box in (self.case_filter, self.folder_filter, self.status_filter):
+            with QSignalBlocker(box):
+                box.setCurrentIndex(0)
+        for box in (self.from_date, self.to_date):
+            with QSignalBlocker(box):
+                box.setDate(box.minimumDate())
+        self.media_search.clear()
+        self._filter_media()
+
+    def _selected(self):
+        return [row for index in self.media_list.selectionModel().selectedRows() if (row := self.model.record_at(index.row()))]
+
+    def _copy_selection(self):
+        paths = [Path(row.path) for row in self._selected()]
+        if paths and all(path.is_file() for path in paths):
+            copy_paths(paths)
+
+    def _keyboard_file_menu(self):
+        index = self.media_list.currentIndex()
+        if not index.isValid():
+            selected = self.media_list.selectionModel().selectedRows()
+            if selected:
+                index = selected[0]
+        if index.isValid():
+            self.media_list.scrollTo(index)
+            self._record_context_menu(self.media_list.visualRect(index).center())
+
+    def _record_context_menu(self, position):
+        index = self.media_list.indexAt(position)
+        row = self.model.record_at(index.row()) if index.isValid() else None
+        if row is None:
+            return
+        if not self.media_list.selectionModel().isRowSelected(index.row()):
+            self.media_list.selectRow(index.row())
+        records = self._selected() or [row]
+        self._show_file_menu(row, records, self.media_list.viewport().mapToGlobal(position))
+
+    def _playback_context_menu(self, position):
+        row = next((r for r in self.records if r.path == str(self.current_path)), None)
+        if row:
+            self._show_file_menu(row, [row], self.playback_label.mapToGlobal(position))
+
+    def _show_file_menu(self, row, records, position):
+        path = Path(row.path)
+        can_retry = row.kind in ("Audio", "Video") and self.speech_job is None
+        menu = file_menu(self, [Path(r.path) for r in records], editor=self.editor,
+                         details=lambda: self._record_details(row),
+                         languages=(lambda: self._language_dialog(path)) if can_retry else None,
+                         retry=(lambda: self._index_file(path, retry=True)) if can_retry else None,
+                         activate=lambda: self._activate_video(row), video=row.kind == "Video",
+                         label_actions=lambda submenu: self._label_actions(submenu, records),
+                         open_file=lambda: self._open_record(row))
+        try:
+            menu.exec(position)
+        finally:
+            menu.deleteLater()
+
+    def _label_actions(self, menu, records):
+        try:
+            names = saved_labels(self.conn)
+        except sqlite3.Error as error:
+            menu.addAction("Labels unavailable").setEnabled(False)
+            self.statusBar().showMessage(f"Could not read labels · {error}", 8000)
+            return
+        paths = tuple(row.path for row in records)
+        new = menu.addAction("New tag / case / collection…")
+        new.triggered.connect(lambda: self._choose_label(paths, names))
+        if len(names) > 12:
+            find = menu.addAction("Find existing…")
+            find.triggered.connect(lambda: self._choose_label(paths, names, existing=True))
+            menu.addSection("Most used")
+        elif names:
+            menu.addSeparator()
+        for name in sorted(list(names.values())[:12], key=str.casefold):
+            count = sum(any(t.strip().casefold() == name.strip().casefold() for t in r.labels)
+                        for r in records)
+            title = name.replace("&", "&&")
+            if 0 < count < len(paths):
+                title += f"  ({count} of {len(paths)})"
+            action = menu.addAction(title)
+            action.setData(name)
+            if count == len(paths):
+                action.setCheckable(True)
+                action.setChecked(True)
+                action.setEnabled(False)
+            else:
+                action.triggered.connect(lambda checked=False, tag=name: self._add_label(paths, tag))
+
+    def _choose_label(self, paths, names, existing=False):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Find a tag, case or collection" if existing else "New tag, case or collection")
+        form = QFormLayout(dialog)
+        target = QLabel()
+        target.setTextFormat(Qt.PlainText)
+        target.setWordWrap(True)
+        target.setText(Path(paths[0]).name if len(paths) == 1 else f"{len(paths):,} selected files")
+        form.addRow("Add to", target)
+        box = QComboBox()
+        box.setMinimumWidth(330)
+        box.setEditable(True)
+        box.setInsertPolicy(QComboBox.NoInsert)
+        box.addItems(sorted(names.values(), key=str.casefold))
+        box.setCurrentIndex(-1)
+        box.completer().setFilterMode(Qt.MatchContains)
+        box.completer().setCaseSensitivity(Qt.CaseInsensitive)
+        box.lineEdit().setPlaceholderText("Search by name or number" if existing else "Enter a name or case number")
+        form.addRow("Name", box)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        save = buttons.button(QDialogButtonBox.Ok)
+
+        def validate(text):
+            key = text.strip().casefold()
+            save.setEnabled(bool(key) and (not existing or key in names))
+            save.setText("Add" if existing or key in names else "Create and add")
+
+        box.currentTextChanged.connect(validate)
+        validate("")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        box.setFocus()
+        if dialog.exec() and save.isEnabled():
+            self._add_label(paths, box.currentText())
+        dialog.deleteLater()
+
+    def _add_label(self, paths, name):
+        try:
+            with self.conn:
+                tag, count = add_label(self.conn, paths, name)
+        except (ValueError, sqlite3.Error) as error:
+            QMessageBox.warning(self, "Could not add label", str(error))
+            return
+        self._refresh_catalog(force=True)
+        message = (f"Added “{tag}” to {count:,} file{'s' if count != 1 else ''}" if count
+                   else f"Selection already has “{tag}”")
+        self.statusBar().showMessage(message, 6000)
+
+    def _activate_video(self, record):
+        path = Path(record.path)
+        if self.current_path != path or self.editor.source != path:
+            with QSignalBlocker(self.use_preview):
+                self.use_preview.setChecked(False)
+            self._open_record(record)
+        return self.editor.source == path
+
+    def _record_details(self, record):
+        lines = [record.path, f"{record.kind} · {record.file_format}", f"Analysis   {record.status}",
+                 f"Library date   {record.day or 'Unknown'} ({record.basis})"]
+        if record.size_bytes is not None:
+            lines.append(f"Library size   {record.size_bytes:,} bytes")
+        if record.media_id is not None:
+            catalog = self.conn.execute("SELECT sha256,work_dir FROM media WHERE id=?", (record.media_id,)).fetchone()
+            if catalog:
+                lines.extend([f"Indexed SHA-256   {catalog['sha256']}", f"Analysis folder   {catalog['work_dir']}"])
+        show_inspection(self, "media", record.path, "\n".join(lines))
+
+    def _update_actions(self, *_):
+        selection = self.media_list.selectionModel().selection()
+        single = len(selection) == 1 and selection[0].height() == 1
+        row = self.model.record_at(selection[0].top()) if single else None
+        single = row is not None
+        self.selected_recording_path = Path(row.path) if single else None
+        self.retry_transcript.setEnabled(self.speech_job is None)
+        self.retry_transcript.setText("Transcribing…" if self.transcribing_path and self.transcribing_path == self.current_path
+                                     else "Retry transcription now")
+        self.index_action.setEnabled(self.speech_job is None)
+        self.index_selected.setEnabled(single and self.speech_job is None and self.selected_recording_path.suffix.lower() in MEDIA_EXTENSIONS)
+        self.language_action.setEnabled(self.index_selected.isEnabled())
+        self.language_button.setEnabled(self.speech_job is None and bool(self.speaker_key))
+        self.full_button.setEnabled(self.current_path is not None)
+        self.external_vlc_button.setEnabled(self.current_path is not None)
+        self.copy_caption_button.setEnabled(bool(self.current_work_dir and (self.current_work_dir / "transcript.srt").is_file()))
+        self.load_preview_button.setEnabled(self._preview_ready())
+        self.organize_button.setEnabled(bool(selection))
+        self.play_selected.setEnabled(single)
+        self.play_button.setEnabled(single or self.current_path is not None)
+        self._update_play_caption()
+        self.stop_button.setEnabled(self.current_path is not None)
+        selected_photo = single and self.selected_recording_path.suffix.lower() in IMAGE_EXTENSIONS
+        self.play_selected.setText("View selected image" if selected_photo else "Play selected recording")
+        if self.stage.currentWidget() is self.photo_view:
+            self.play_button.setEnabled(single and self.selected_recording_path != self.current_path)
+            self.stop_button.setEnabled(False)
+        self.open_source_button.setEnabled(self.current_path is not None)
+        self.open_analysis_button.setEnabled(self.current_work_dir is not None)
+
+    def _organize(self):
+        selected = self._selected()
+        if not selected:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Organize {len(selected)} recording(s)")
+        layout = QFormLayout(dialog)
+        action = QComboBox()
+        action.addItems(["Add label", "Remove label"])
+        label = QComboBox()
+        label.setEditable(True)
+        label.addItems(sorted({"HRTO", "LTB", *(tag for row in self.records for tag in row.labels)}, key=str.casefold))
+        label.setCurrentIndex(-1)
+        label.lineEdit().setPlaceholderText("e.g. HRTO 2026-12345 or an investigation name")
+        label.setMinimumWidth(300)
+        layout.addRow(action, label)
+        dates = QComboBox()
+        dates.addItems(["Keep existing dates", "Set recording date", "Restore inferred date"])
+        day = QDateEdit(QDate.currentDate())
+        day.setDisplayFormat("yyyy-MM-dd")
+        day.setCalendarPopup(True)
+        if len(selected) == 1 and selected[0].day:
+            day.setDate(QDate.fromString(selected[0].day, Qt.ISODate))
+        day.setEnabled(False)
+        dates.currentIndexChanged.connect(lambda index: day.setEnabled(index == 1))
+        layout.addRow(dates, day)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addRow(buttons)
+        if not dialog.exec():
+            return
+        tag = label.currentText().strip()
+        try:
+            with self.conn:
+                if tag and action.currentIndex() == 0:
+                    add_label(self.conn, (row.path for row in selected), tag)
+                for row in selected:
+                    if tag and action.currentIndex() == 1:
+                        self.conn.execute("DELETE FROM review_labels WHERE path=? AND label=?", (row.path, tag))
+                    if dates.currentIndex() == 1:
+                        self.conn.execute("INSERT OR REPLACE INTO review_dates VALUES (?, ?)",
+                                          (row.path, day.date().toString(Qt.ISODate)))
+                    elif dates.currentIndex() == 2:
+                        self.conn.execute("DELETE FROM review_dates WHERE path=?", (row.path,))
+        except sqlite3.Error as error:
+            QMessageBox.warning(self, "Could not save changes", str(error))
+            return
+        self._refresh_catalog(force=True)
+
+    def _drop_highlight(self, enabled):
+        if bool(self.drop_hint.property("hover")) != enabled:
+            self.drop_hint.setProperty("hover", enabled)
+            self.drop_hint.style().unpolish(self.drop_hint)
+            self.drop_hint.style().polish(self.drop_hint)
+            self.drop_hint.update()
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if kind == QEvent.MouseButtonDblClick and watched in (self.video_frame, self.photo_view):
+            if event.button() == Qt.LeftButton:
+                self._toggle_fullscreen()
+                return True
+        if kind == QEvent.MouseMove and self.fullscreen_state is not None:
+            self._reveal_controls()
+        if (kind == QEvent.KeyPress and isinstance(watched, QWidget) and watched.window() is self
+                and event.modifiers() == Qt.NoModifier and not isinstance(watched, (QLineEdit, QComboBox, QDateEdit))):
+            if event.key() == Qt.Key_C and self.captions.isEnabled():
+                self._reveal_controls()
+                self.captions.button.click()
+                return True
+            if event.key() == Qt.Key_Space and self.fullscreen_state is not None:
+                self._reveal_controls()
+                self._toggle_play()
+                return True
+        if kind not in (QEvent.DragEnter, QEvent.DragMove, QEvent.DragLeave, QEvent.Drop):
+            return super().eventFilter(watched, event)
+        if not isinstance(watched, QWidget) or watched.window() is not self:
+            return super().eventFilter(watched, event)
+        if kind == QEvent.DragLeave:
+            self._drop_highlight(False)
+            return False
+        if not event.mimeData().hasUrls():
+            return False
+        urls = event.mimeData().urls()
+        if (not event.possibleActions() & Qt.CopyAction or not urls
+                or any(not url.isLocalFile() or url.host() not in ("", "localhost") for url in urls)):
+            event.ignore()
+            return True
+        event.setDropAction(Qt.CopyAction)
+        event.accept()
+        self._drop_highlight(kind != QEvent.Drop)
+        if kind == QEvent.Drop:
+            paths = list(dict.fromkeys(Path(url.toLocalFile()) for url in urls))
+            # Return control to the file manager before opening our choice dialog.
+            QTimer.singleShot(0, lambda: self._drop_options(paths))
+        return True
+
+    def _drop_options(self, paths):
+        if self.speech_job is not None:
+            self.statusBar().showMessage("An analysis job is running. Drop again after it finishes.", 8000)
+            return
+        folders = [p for p in paths if p.is_dir()]
+        files = [p for p in paths if p.is_file() and p.suffix.lower() in LIBRARY_EXTENSIONS]
+        if not folders and not files:
+            QMessageBox.information(self, "No supported media", "Drop a local image, audio file, video or folder.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Add or analyze media")
+        layout = QVBoxLayout(dialog)
+        summary = QLabel(f"{len(files)} file(s) · {len(folders)} folder(s)")
+        if len(paths) == 1:
+            summary.setTextFormat(Qt.PlainText)
+            summary.setText(paths[0].name or str(paths[0]))
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+        layout.addWidget(QLabel("Catalog supported files" + (" in these folders and subfolders." if folders else ".")))
+        if len(files) + len(folders) < len(paths):
+            layout.addWidget(QLabel(f"Unavailable or unsupported items skipped: {len(paths) - len(files) - len(folders)}"))
+        speech = QCheckBox("Transcribe speech in audio and video")
+        objects = QCheckBox("Detect objects in photos and video frames")
+        context = QCheckBox("Analyze video scene changes and camera-compensated motion")
+        speech.setEnabled(bool(folders) or any(p.suffix.lower() in MEDIA_EXTENSIONS for p in files))
+        objects.setEnabled(bool(folders) or any(p.suffix.lower() in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS for p in files))
+        context.setEnabled(bool(folders) or any(p.suffix.lower() in VIDEO_EXTENSIONS for p in files))
+        layout.addWidget(speech)
+        languages = LanguageOptions(dialog)
+        languages.hide()
+        layout.addWidget(languages)
+        language_note = QLabel()
+        language_note.setWordWrap(True)
+        layout.addWidget(language_note)
+        layout.addWidget(objects)
+        layout.addWidget(context)
+        layout.addWidget(QLabel("Selected analysis runs locally. Object detection and motion analysis run on CPU."))
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        accept = buttons.button(QDialogButtonBox.Ok)
+        single_speech = len(files) == 1 and not folders
+        def caption():
+            prompt = single_speech and speech.isChecked() and not objects.isChecked() and not context.isChecked()
+            languages.setVisible(speech.isChecked() and not prompt)
+            if prompt:
+                accept.setText("Choose language…")
+                accept.setEnabled(True)
+                language_note.setText("Whisper will check the spoken language before you start.")
+                language_note.show()
+                return
+            accept.setText("Add and analyze" if speech.isChecked() or objects.isChecked() or context.isChecked() else "Add to library")
+            code = languages.source.currentData()
+            error = languages.validate(None if code == "auto" else code, False) if speech.isChecked() else ""
+            accept.setEnabled(not error)
+            language_note.setVisible(speech.isChecked())
+            language_note.setText(error or ("Auto-detect checks each new recording separately." if code == "auto"
+                                             else "This choice re-transcribes each selected recording and keeps previous versions."))
+        languages.source.currentIndexChanged.connect(caption)
+        languages.target.currentIndexChanged.connect(caption)
+        speech.toggled.connect(caption)
+        objects.toggled.connect(caption)
+        context.toggled.connect(caption)
+        caption()
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.Accepted:
+            analyses = [name for name, enabled in (
+                ("speech", speech.isChecked()), ("objects", objects.isChecked()), ("context", context.isChecked()),
+            ) if enabled]
+            if single_speech and analyses == ["speech"]:
+                self._language_dialog(files[0])
+                return
+            arguments = ["--dropped-files"]
+            if speech.isChecked():
+                arguments.extend(languages.arguments())
+            for analysis in analyses:
+                arguments.extend(("--analysis", analysis))
+            self._start_index_job(arguments, "Processing dropped media", files + folders)
+
+    def _choose_index_file(self):
+        extensions = " ".join("*" + ext for ext in sorted(MEDIA_EXTENSIONS))
+        name, _ = QFileDialog.getOpenFileName(self, "Index speech for one recording on CPU",
+            str(self.selected_recording_path.parent if self.selected_recording_path else Path.home()),
+            f"Recordings ({extensions});;All files (*)")
+        if name:
+            self._index_file(Path(name))
+
+    def _saved_speech(self, path):
+        record = next((r for r in self.records if r.path == str(path)), None)
+        if record is None or record.media_id is None:
+            return None
+        row = self.conn.execute("""
+            SELECT work_dir FROM media WHERE id=? AND EXISTS(
+                SELECT 1 FROM transcript WHERE media_id=media.id)
+        """, (record.media_id,)).fetchone()
+        return Path(row["work_dir"]) if row else None
+
+    def _language_dialog(self, path, *, retry=False):
+        if self.speech_job is not None or not path:
+            return
+        saved = self._saved_speech(path)
+        metadata = language_metadata(saved)
+        code = "mixed" if metadata.get("requested_language") == "mixed" else metadata.get("language")
+        dialog = LanguageDialog(self, path, self.derived_dir, existing=bool(saved), saved=code)
+        try:
+            if dialog.exec() != QDialog.Accepted:
+                return
+            options = dialog.arguments()
+            if retry and not saved:
+                options.append("--retry-transcript")
+            target = dialog.options.target.currentData() or "original"
+            self.pending_subtitles = (path, target)
+            self._start_index_job(["--file", str(path), *options], f"Processing speech · {path.name}", speech_path=path)
+        finally:
+            dialog.deleteLater()
+
+    def _index_file(self, path, *, retry_empty=False, retry=False, interactive=True):
+        if self.speech_job is not None or path is None:
+            return
+        if interactive and (retry or retry_empty or not self._saved_speech(path)):
+            self._language_dialog(path, retry=retry or retry_empty)
+            return
+        arguments = ["--file", str(path), "--language", "auto"]
+        if retry:
+            arguments.append("--retry-transcript")
+        elif retry_empty:
+            arguments.append("--retry-empty-transcript")
+        self._start_index_job(arguments, f"Transcribing on CPU · {path.name}", speech_path=path)
+
+    def _start_index_job(self, arguments, message, paths=None, *, speech_path=None):
+        launcher = index_launcher()
+        try:
+            self.speech_log = tempfile.TemporaryFile()
+            with tempfile.TemporaryFile() as inputs:
+                if paths is not None:
+                    inputs.write(json.dumps([str(p) for p in paths]).encode())
+                    inputs.seek(0)
+                self.speech_job = subprocess.Popen(
+                    [launcher, "--derived", str(self.derived_dir), *arguments],
+                    stdin=inputs, stdout=self.speech_log, stderr=subprocess.STDOUT, start_new_session=True,
+                )
+        except OSError as error:
+            self.pending_subtitles = None
+            if self.speech_log:
+                self.speech_log.close()
+            QMessageBox.warning(self, "Could not start indexing", str(error))
+            return
+        self.transcribing_path = speech_path
+        self.intake_status.setText(message)
+        self.speech_timer.start()
+        self._update_actions()
+
+    def _check_index_job(self):
+        result = self.speech_job.poll()
+        if result is None:
+            if not hasattr(os, "pread"):
+                return
+            fd = self.speech_log.fileno()
+            size = os.fstat(fd).st_size
+            for line in reversed(os.pread(fd, 4096, max(0, size - 4096)).decode(errors="replace").splitlines()):
+                if "INFO Translating " in line:
+                    self.intake_status.setText(line.partition("INFO ")[2][:110])
+                    break
+                if re.match(r"^\[\d+/\d+\]", line):
+                    self.intake_status.setText(line[:110])
+                    break
+            return
+        self.speech_timer.stop()
+        self.speech_log.seek(max(0, self.speech_log.seek(0, os.SEEK_END) - 3000))
+        output = self.speech_log.read().decode(errors="replace").strip()
+        self.speech_log.close()
+        finished_path = self.transcribing_path
+        self.speech_job = None
+        self.transcribing_path = None
+        if result:
+            self.pending_subtitles = None
+        self._update_actions()
+        self.refresh_open_after_job = True
+        self._refresh_catalog(force=True)
+        if result:
+            self.intake_status.setText("Indexing finished with errors")
+            QMessageBox.warning(self, "Media indexing", output or f"Exit code {result}")
+        elif finished_path is not None:
+            self.intake_status.setText(f"Transcription finished · {finished_path.name}")
+        else:
+            self.intake_status.setText(output.splitlines()[-1] if output else "Indexing finished")
 
     def _add_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
             self,
-            "Add audio or video files",
+            "Add media files",
             str(Path.home()),
-            "Media files (*.mp4 *.mkv *.avi *.mov *.m4v *.webm *.mts *.m2ts *.ts "
-            "*.mp3 *.wav *.flac *.m4a *.aac *.ogg *.opus *.wma *.aax);;All files (*)",
+            "Media files (" + " ".join("*" + ext for ext in sorted(LIBRARY_EXTENSIONS)) + ");;All files (*)",
         )
         if paths:
             self._start_import(paths)
@@ -702,158 +1752,114 @@ class OphanimAVPlayer(QMainWindow):
     def _set_import_controls(self, enabled: bool) -> None:
         self.add_files_button.setEnabled(enabled)
         self.add_folder_button.setEnabled(enabled)
-        self.index_now_button.setEnabled(enabled)
 
-    def _start_import(self, selections: list[str]) -> None:
-        if self.import_worker is not None and self.import_worker.isRunning():
-            QMessageBox.information(self, "Import active", "A duplicate-check scan is already running.")
+    def _start_import(self, selections):
+        if self.import_worker is not None:
             return
         self._set_import_controls(False)
-        self.intake_status.setText("Enumerating media and calculating SHA-256 values...")
-        self.import_worker = ImportWorker(selections, self.db_path, self.registry_path)
-        self.import_worker.progress.connect(self._import_progress)
+        self.intake_status.setText("Reading filenames and dates…")
+        self.import_worker = ImportWorker(selections, self.db_path, {row.path for row in self.records})
+        self.import_worker.progress.connect(lambda count, name: self.intake_status.setText(f"{count:,} files scanned · {name}"))
         self.import_worker.completed.connect(self._import_completed)
-        self.import_worker.failed.connect(self._import_failed)
+        self.import_worker.failed.connect(lambda error: self.intake_status.setText(f"Import failed: {error}"))
+        self.import_worker.finished.connect(self._import_finished)
         self.import_worker.start()
 
-    def _import_progress(self, current: int, total: int, name: str) -> None:
-        self.intake_status.setText(f"Duplicate check {current}/{total}: {name}")
-
-    def _import_completed(self, summary: dict) -> None:
+    def _import_finished(self):
+        self.import_worker.deleteLater()
+        self.import_worker = None
         self._set_import_controls(True)
-        added = list(summary.get("added") or [])
-        already = list(summary.get("already") or [])
-        errors = list(summary.get("errors") or [])
-        self.intake_status.setText(
-            f"Added: {len(added)}; already added or duplicate: {len(already)}; errors: {len(errors)}"
-        )
+
+    def _import_completed(self, result):
+        added, seen, errors = result
         self._refresh_catalog(force=True)
-        if added:
-            self._index_now(quiet=True)
-        lines = [
-            f"New files queued: {len(added)}",
-            f"Already added or duplicate: {len(already)}",
-            f"Errors: {len(errors)}",
-        ]
-        if already:
-            lines.append("\nDuplicate examples:")
-            for entry in already[:8]:
-                lines.append(f"  {Path(entry['path']).name}: {entry['reason']}")
+        self.intake_status.setText(f"Added {added:,} · Already listed {seen - added:,} · Errors {len(errors):,}")
         if errors:
-            lines.append("\nError examples:")
-            for entry in errors[:8]:
-                lines.append(f"  {Path(entry['path']).name}: {entry['reason']}")
-        QMessageBox.information(self, "BODYCAM intake result", "\n".join(lines))
-        self.import_worker = None
+            QMessageBox.warning(self, "Files skipped", "\n".join(errors[:10]))
 
-    def _import_failed(self, message: str) -> None:
-        self._set_import_controls(True)
-        self.intake_status.setText(f"Import failed: {message}")
-        QMessageBox.critical(self, "Import failed", message)
-        self.import_worker = None
+    def _play_selected(self):
+        rows = self._selected()
+        if len(rows) == 1:
+            self._open_record(rows[0])
 
-    def _index_now(self, quiet: bool = False) -> None:
-        active = subprocess.run(
-            ["systemctl", "--user", "is-active", "--quiet", "ophanim-av-index.service"],
-            check=False,
-        ).returncode == 0
-        if active:
-            queued = subprocess.run(
-                ["systemctl", "--user", "start", "ophanim-av-rescan.service"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if queued.returncode == 0:
-                self.intake_status.setText(
-                    "Files are queued; an automatic rescan will start as soon as the active pass finishes."
-                )
-                if not quiet:
-                    QMessageBox.information(
-                        self,
-                        "Rescan queued",
-                        "The current file was not interrupted. A new indexing pass will start automatically when the active pass finishes.",
-                    )
-            else:
-                message = (queued.stderr or queued.stdout or "could not queue rescan").strip()
-                self.intake_status.setText(f"Files are queued; rescan scheduling failed: {message}")
-                if not quiet:
-                    QMessageBox.critical(self, "Could not queue rescan", message)
+    def _open_record(self, record):
+        if record is None:
             return
-        result = subprocess.run(
-            ["systemctl", "--user", "start", "ophanim-av-index.service"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode == 0:
-            self.intake_status.setText("Indexer started; queued files will appear as processing shortly.")
-        else:
-            message = (result.stderr or result.stdout or "systemctl start failed").strip()
-            self.intake_status.setText(f"Could not start indexer: {message}")
-            if not quiet:
-                QMessageBox.critical(self, "Indexer start failed", message)
-
-    def _open_media_item(self, item: QListWidgetItem) -> None:
-        media_id = item.data(MEDIA_ROLE)
-        if media_id is None:
-            QMessageBox.information(
-                self,
-                "Queued for indexing",
-                "This file has been added and passed duplicate checks. "
-                "It will become playable after the indexer creates its catalog entry.",
-            )
+        if record.media_id is not None:
+            self._open_media_id(record.media_id, preserve_ms=None, source_path=Path(record.path))
             return
-        self._open_media_id(int(media_id), preserve_ms=None)
+        path = Path(record.path)
+        if not path.is_file():
+            QMessageBox.warning(self, "Source unavailable", str(path))
+            return
+        self.current_media_id = self.current_work_dir = None
+        self.current_status = self.current_error = ""
+        self.current_path = self.opened_playback_path = path
+        self.review_intervals = []
+        self.statusBar().clearMessage()
+        self._reset_details()
+        if path.suffix.lower() in IMAGE_EXTENSIONS:
+            self._show_photo(path)
+            return
+        self._show_missing_transcript()
+        self._start_media(path, path.suffix.lower() not in VIDEO_EXTENSIONS)
+        self._load_detail_tab(self.details.currentIndex())
+        self.setWindowTitle(f"OphanimAV · {path.name}")
+        self.playback_label.setText(path.name)
+        self._update_actions()
 
-    def _open_media_id(self, media_id: int, preserve_ms: int | None) -> None:
+    def _open_media_id(self, media_id: int, preserve_ms: int | None, source_path=None) -> None:
+        self.conn.commit()
         row = self.conn.execute("SELECT * FROM media WHERE id=?", (media_id,)).fetchone()
         if not row:
             return
-        source_path = Path(row["source_path"])
+        source_path = source_path or Path(row["source_path"])
         work_dir = Path(row["work_dir"])
         if not source_path.is_file():
             QMessageBox.critical(self, "Missing file", f"Source file no longer exists:\n{source_path}")
             return
 
+        if str(source_path) != row["source_path"]:
+            alias = self.conn.execute("""
+                SELECT r.mtime_ns FROM media_aliases a LEFT JOIN review_sources r ON r.path=a.source_path
+                WHERE a.source_path=? AND a.media_id=? AND a.sha256=?
+            """, (str(source_path), media_id, row["sha256"])).fetchone()
+            stat = source_path.stat()
+            if (alias is None or stat.st_size != row["size_bytes"]
+                    or (alias[0] is not None and alias[0] != stat.st_mtime_ns)):
+                QMessageBox.warning(self, "Recording has changed", "Choose File → Index selected recording to verify this copy.")
+                return
+
+        changed = self.current_media_id != media_id or self.current_path != source_path
+        previous_key = self.speaker_key
         self.current_media_id = media_id
         self.current_path = source_path
         self.current_work_dir = work_dir
         self.current_status = str(row["status"])
         self.current_error = str(row["error"] or "")
 
+        if source_path.suffix.lower() in IMAGE_EXTENSIONS:
+            self._reset_details()
+            self._show_photo(source_path)
+            return
+
         annotated = work_dir / "annotated-preview.mp4"
         playback_path = annotated if self.use_preview.isChecked() and annotated.is_file() else source_path
         self.opened_playback_path = playback_path
-        media = self.vlc_instance.media_new(str(playback_path))
-        subtitle = work_dir / "transcript.srt"
-        if subtitle.is_file():
-            media.add_option(f":sub-file={subtitle}")
-            self.caption_label.setText(f"Captions: {subtitle}")
-        else:
-            self.caption_label.setText(f"Captions pending: {subtitle}")
-        self.load_preview_button.setEnabled(annotated.is_file() and playback_path != annotated)
-        self.player.set_media(media)
-        self._attach_video_output()
-        self.player.play()
+        self._start_media(playback_path, row["media_type"] == "audio" and playback_path == source_path)
         if preserve_ms is not None:
-            QTimer.singleShot(500, lambda: self.player.set_time(max(0, preserve_ms)))
+            QTimer.singleShot(500, lambda: self.player.set_time(max(0, preserve_ms))
+                              if self.opened_playback_path == playback_path else None)
         self.play_button.setText("Pause")
 
-        if playback_path == annotated:
-            self.playback_label.setText(
-                "AI review preview; object boxes, track IDs, confidence, and compensated motion are burned into this derivative."
-            )
-        elif row["media_type"] == "video":
-            self.playback_label.setText(
-                f"Original video; AI preview is not ready. Status: {row['status']}"
-            )
-        else:
-            self.playback_label.setText(f"Audio playback. Status: {row['status']}")
+        source_kind = "Annotated preview" if playback_path == annotated else "Original"
+        self.playback_label.setText(f"{source_path.name} · {source_kind}")
+        self.statusBar().clearMessage()
+        self._update_actions()
 
-        self._load_transcript(media_id, work_dir)
-        self._load_events(media_id, row)
-        self._load_outputs(work_dir)
+        if changed or self.speaker_key != previous_key:
+            self._reset_details()
+            self._load_detail_tab(self.details.currentIndex())
         review_path = work_dir / "review-intervals.json"
         try:
             self.review_intervals = (
@@ -862,114 +1868,186 @@ class OphanimAVPlayer(QMainWindow):
             )
         except Exception:
             self.review_intervals = []
-        self.setWindowTitle(f"OphanimAV Review Player; {source_path.name}")
+        self.setWindowTitle(f"OphanimAV · {source_path.name}")
+
+    def _show_photo(self, path):
+        self.timer.stop()
+        self.player.stop()
+        self.video_transport.detach()
+        self.editor.set_source(None)
+        self._set_review_source()
+        self.review_intervals = []
+        self.stage.setCurrentWidget(self.photo_view)
+        self.captions.reset(None, None)
+        preview = self.current_work_dir / "detected-image.jpg" if self.current_work_dir else None
+        show_boxes = preview and preview.is_file() and self.use_preview.isChecked()
+        self.opened_playback_path = preview if show_boxes else path
+        try:
+            self.photo_view.load(self.opened_playback_path)
+        except (OSError, ValueError) as error:
+            self.photo_view.picture = QPixmap()
+            self.photo_view.update()
+            QMessageBox.warning(self, "Could not display image", str(error))
+        self.playback_label.setText(f"{path.name} · " + ("Detected objects" if show_boxes else "Original image"))
+        self.playback_label.show()
+        self.time_label.setText("Still image")
+        self.position.setValue(0)
+        for control in (self.position, self.rate, self.auto_skip):
+            control.setEnabled(False)
+        self.use_preview.setEnabled(bool(preview and preview.is_file()))
+        self.details.setCurrentIndex(1)
+        self._load_detail_tab(1)
+        self.setWindowTitle(f"OphanimAV · {path.name}")
+        self._update_actions()
+
+    def _set_stage(self, audio_only):
+        for control in (self.position, self.rate, self.auto_skip, self.use_preview):
+            control.setEnabled(True)
+        self.playback_label.show()
+        self.stage.setCurrentIndex(0 if audio_only else 1)
+        if audio_only:
+            icon = QIcon.fromTheme("audio-headphones", self.style().standardIcon(QStyle.SP_MediaVolume))
+            self.stage_icon.setPixmap(icon.pixmap(64, 64))
+            self.stage_caption.setText("Audio recording")
+        self.last_tick = None
+        self.timer.start()
 
     def _reload_current_at_same_time(self) -> None:
         if self.current_media_id is None:
             return
-        self._open_media_id(self.current_media_id, preserve_ms=max(0, self.player.get_time()))
+        self._open_media_id(self.current_media_id, preserve_ms=max(0, self.player.get_time()), source_path=self.current_path)
 
-    def _load_finished_preview(self) -> None:
-        if self.current_media_id is None or self.current_work_dir is None:
-            return
-        preview = self.current_work_dir / "annotated-preview.mp4"
-        if not preview.is_file():
-            return
-        self.use_preview.setChecked(True)
-        if self.opened_playback_path != preview:
-            self._reload_current_at_same_time()
-
-    def _refresh_current_media_if_ready(self) -> None:
-        if self.current_media_id is None:
-            return
-        row = self.conn.execute(
-            "SELECT status, error, work_dir FROM media WHERE id=?", (self.current_media_id,)
-        ).fetchone()
-        if not row:
-            return
-        work_dir = Path(row["work_dir"])
-        preview = work_dir / "annotated-preview.mp4"
-        status_changed = str(row["status"]) != self.current_status
-        preview_ready = preview.is_file() and self.opened_playback_path != preview
-        if status_changed:
-            self.current_status = str(row["status"])
-            self.current_error = str(row["error"] or "")
-            media_row = self.conn.execute(
-                "SELECT * FROM media WHERE id=?", (self.current_media_id,)
-            ).fetchone()
-            if media_row:
-                self._load_transcript(self.current_media_id, work_dir)
-                self._load_events(self.current_media_id, media_row)
-                self._load_outputs(work_dir)
-            self.playback_label.setText(
-                f"Background indexing status: {self.current_status.upper()}. "
-                "Current playback was left uninterrupted."
-            )
-        self.load_preview_button.setEnabled(preview_ready)
-        if (
-            preview_ready
-            and self.use_preview.isChecked()
-            and self.auto_load_preview.isChecked()
-        ):
-            self._open_media_id(self.current_media_id, preserve_ms=max(0, self.player.get_time()))
-
-    def _load_transcript(self, media_id: int, work_dir: Path) -> None:
-        self.transcript_view.clear()
+    def _reset_details(self):
+        self.loaded_tabs.clear()
+        self.transcript_segments = []
+        self.speaker_labels = {}
+        self.json_words = {}
+        self.has_sql_words = False
         self.word_starts = []
         self.word_records = []
-        self.active_word_index = -1
+        self.active_word_index = None
+        self.transcript_page = 0
+        self.empty_transcript.hide()
+        self.transcript_view.show()
+        self.transcript_view.clear()
+        self.transcript_nav.hide()
+        self.detection_summary.hide()
+        self.events.set_events([])
+        self.output_list.clear()
+        self.event_summary_label.clear()
 
-        words: list[sqlite3.Row | dict] = []
-        if self.word_seek.isChecked() and sql_table_exists(self.conn, "transcript_words"):
-            words = self.conn.execute(
-                """
-                SELECT segment_start, start, end, word, probability
-                FROM transcript_words WHERE media_id=? ORDER BY start, id
-                """,
-                (media_id,),
-            ).fetchall()
+    def _reload_events(self):
+        self.loaded_tabs.discard(1)
+        if self.details.currentIndex() == 1:
+            self._load_detail_tab(1)
 
-        if self.word_seek.isChecked() and not words:
+    def _load_detail_tab(self, tab):
+        if tab in self.loaded_tabs or not self.current_path or (tab == 0 and self.current_media_id is None):
+            return
+        if tab == 0:
+            self._load_transcript(self.current_media_id, self.current_work_dir)
+        elif tab == 2:
+            self._load_outputs()
+        else:
+            kind = self.event_filter.currentText()
+            query = self.event_search.text().strip().lower()
+            clauses, parameters = ["media_id=?"], [self.current_media_id]
+            if kind != "all":
+                clauses.append("kind=?")
+                parameters.append(kind)
+            if query:
+                clauses.append("instr(lower(kind || ' ' || label || ' ' || coalesce(metadata_json, '')), ?)>0")
+                parameters.append(query)
+            where = " AND ".join(clauses)
+            total = self.conn.execute(f"SELECT COUNT(*) FROM events WHERE {where}", parameters).fetchone()[0]
+            rows = self.conn.execute(f"""
+                SELECT start, end, kind, label, confidence, metadata_json FROM events
+                WHERE {where} ORDER BY start, kind, label LIMIT ?
+            """, [*parameters, MAX_EVENTS_PER_VIEW]).fetchall()
+            if kind in ("all", "bookmark"):
+                pins = [b.as_event() for b in self.bookmarks if b.in_events and
+                        query in f"bookmark {b.title} {b.note}".lower()]
+                total += len(pins)
+                rows.extend(pins)
+                rows.sort(key=lambda row: row["start"])
+            self.event_summary_label.setText(f"{len(rows):,} of {total:,}" if total > len(rows) else f"{total:,} events")
+            self.events.set_events(rows, self.current_error)
+            summary = self.current_work_dir and self.current_work_dir / "object-index.json"
+            if summary and summary.is_file():
+                try:
+                    info = json.loads(summary.read_text())
+                    text = f"{info['detections']:,} detections · {info['frames_examined']:,} frames examined"
+                    if self.current_path.suffix.lower() in VIDEO_EXTENSIONS:
+                        text += f" · every {info['sample_stride']} frame(s)"
+                    self.detection_summary.setText(text)
+                    self.detection_summary.show()
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+        self.loaded_tabs.add(tab)
+
+    def _show_missing_transcript(self, detail=""):
+        self.empty_message.setText("No transcript is available for this recording." + detail)
+        self.retry_transcript.setVisible(self.current_path is not None and self.current_path.suffix.lower() in MEDIA_EXTENSIONS)
+        self.transcript_view.hide()
+        self.empty_transcript.show()
+
+    def _load_transcript(self, media_id, work_dir):
+        self.transcript_segments = self.conn.execute("""
+            SELECT start, end, text, speaker, sentiment_label, sentiment_score
+            FROM transcript WHERE media_id=? ORDER BY start, id
+        """, (media_id,)).fetchall()
+        self.has_sql_words = sql_table_exists(self.conn, "transcript_words") and bool(
+            self.conn.execute("SELECT 1 FROM transcript_words WHERE media_id=? LIMIT 1", (media_id,)).fetchone()
+        )
+        if not self.has_sql_words:
             transcript_json = work_dir / "transcript.json"
             if transcript_json.is_file():
                 try:
-                    segments = json.loads(transcript_json.read_text(encoding="utf-8"))
-                    for segment in segments:
-                        for word in segment.get("words") or []:
-                            if word.get("start") is None or word.get("end") is None:
-                                continue
-                            words.append({
-                                "segment_start": float(segment.get("start", 0.0)),
-                                "start": float(word["start"]),
-                                "end": float(word["end"]),
-                                "word": str(word.get("word") or ""),
-                                "probability": word.get("probability"),
-                            })
-                except Exception:
-                    words = []
-
-        segments = self.conn.execute(
-            """
-            SELECT start, end, text, speaker, sentiment_label, sentiment_score
-            FROM transcript WHERE media_id=? ORDER BY start
-            """,
-            (media_id,),
-        ).fetchall()
-
-        if not words and not segments:
-            message = "No transcript is available yet."
+                    legacy = json.loads(transcript_json.read_text(encoding="utf-8"))
+                    for segment in legacy:
+                        words = [word for word in segment.get("words", [])
+                                 if word.get("start") is not None and word.get("end") is not None]
+                        self.json_words.setdefault(float(segment["start"]), []).extend(words)
+                    self.word_records = sorted((w for group in self.json_words.values() for w in group),
+                                               key=lambda word: float(word["start"]))
+                    self.word_starts = [float(word["start"]) for word in self.word_records]
+                except (OSError, TypeError, ValueError, KeyError, AttributeError):
+                    self.json_words.clear()
+        if not self.transcript_segments:
+            detail = ""
             if self.current_error:
-                message += f"\n\nIndexer error: {self.current_error}"
+                detail = f"\nIndexer error: {self.current_error}"
             elif self.current_status == "processing":
-                message += "\n\nWhisper is still processing this item."
-            self.transcript_view.setPlainText(message)
+                detail = "\nThe previous analysis was incomplete."
+            elif (work_dir / "transcription-metadata.json").is_file():
+                detail = "\nThe previous transcription returned no speech segments."
+            self._show_missing_transcript(detail)
             return
+        try:
+            self._speaker_labels()
+        except (ValueError, TypeError, KeyError, sqlite3.Error) as error:
+            self.statusBar().showMessage(f"Could not load speaker review · {error}", 8000)
+        self._render_page(0)
 
-        self.word_records = words
-        self.word_starts = [float(row["start"]) for row in words]
-        words_by_segment: dict[float, list[sqlite3.Row | dict]] = {}
-        for word in words:
-            words_by_segment.setdefault(float(word["segment_start"]), []).append(word)
+    def _render_page(self, page):
+        count = (len(self.transcript_segments) + SEGMENTS_PER_PAGE - 1) // SEGMENTS_PER_PAGE
+        if not 0 <= page < count:
+            return
+        self.transcript_page = page
+        start = page * SEGMENTS_PER_PAGE
+        segments = self.transcript_segments[start:start + SEGMENTS_PER_PAGE]
+        self.transcript_nav.setVisible(count > 1)
+        self.prev_page.setEnabled(page > 0)
+        self.next_page.setEnabled(page + 1 < count)
+        self.page_label.setText(f"Page {page + 1} of {count}")
+        words_by_segment = self.json_words if self.word_seek.isChecked() else {}
+        if self.has_sql_words and self.word_seek.isChecked():
+            words_by_segment = {}
+            for word in self.conn.execute("""
+                SELECT segment_start, start, end, word, probability FROM transcript_words
+                WHERE media_id=? AND segment_start BETWEEN ? AND ? ORDER BY start, id
+            """, (self.current_media_id, segments[0]["start"], segments[-1]["start"])):
+                words_by_segment.setdefault(word["segment_start"], []).append(word)
 
         style = """
         <style>
@@ -987,8 +2065,9 @@ class OphanimAVPlayer(QMainWindow):
             start = float(segment["start"])
             segment_words = words_by_segment.get(start, [])
             meta_parts = []
-            if segment["speaker"]:
-                meta_parts.append(html.escape(str(segment["speaker"])))
+            speaker = self.speaker_labels.get((round(start * 1000), round(segment["end"] * 1000)))
+            if speaker or segment["speaker"]:
+                meta_parts.append(html.escape(speaker or f"{segment['speaker']} · suggested"))
             if segment["sentiment_label"]:
                 score = float(segment["sentiment_score"] or 0.0)
                 meta_parts.append(f"{html.escape(str(segment['sentiment_label']))} {score:.2f}")
@@ -999,12 +2078,12 @@ class OphanimAVPlayer(QMainWindow):
             )
             if meta:
                 blocks.append(f'<span class="meta">{meta}</span><br>')
-            if segment_words and self.word_seek.isChecked():
+            if segment_words:
                 for word in segment_words:
                     token = str(word["word"]).strip()
                     if not token:
                         continue
-                    probability = word["probability"]
+                    probability = word["probability"] if "probability" in word.keys() else None
                     title = (
                         f"{format_time(float(word['start']), True)} to "
                         f"{format_time(float(word['end']), True)}"
@@ -1020,89 +2099,27 @@ class OphanimAVPlayer(QMainWindow):
             blocks.append("</div>")
         self.transcript_view.setHtml("".join(blocks))
 
-    def _reload_transcript(self, _checked: bool = False) -> None:
-        if self.current_media_id is not None and self.current_work_dir is not None:
-            self._load_transcript(self.current_media_id, self.current_work_dir)
-
-    def _load_events(self, media_id: int, media_row: sqlite3.Row) -> None:
-        self.event_list.clear()
-        kind = self.event_filter.currentText()
-        query = self.event_search.text().casefold().strip()
-        clauses = ["media_id=?"]
-        params: list[object] = [media_id]
-        if kind != "all":
-            clauses.append("kind=?")
-            params.append(kind)
-        if query:
-            clauses.append("lower(kind || ' ' || label || ' ' || coalesce(metadata_json, '')) LIKE ?")
-            params.append(f"%{query}%")
-        where = " AND ".join(clauses)
-        total = int(self.conn.execute(
-            f"SELECT COUNT(*) FROM events WHERE {where}", params
-        ).fetchone()[0])
-        rows = self.conn.execute(
-            f"""
-            SELECT start, end, kind, label, confidence, metadata_json
-            FROM events WHERE {where} ORDER BY start, kind, label
-            LIMIT ?
-            """,
-            [*params, MAX_EVENTS_PER_VIEW],
-        ).fetchall()
-        self.event_list.setUpdatesEnabled(False)
-        for row in rows:
-            confidence = "" if row["confidence"] is None else f"  conf={float(row['confidence']):.2f}"
-            metadata = {}
-            try:
-                metadata = json.loads(row["metadata_json"] or "{}")
-            except Exception:
-                pass
-            detail = ""
-            if row["kind"] == "object" and metadata:
-                detail = f"  track={metadata.get('track_id', '?')}"
-            item = QListWidgetItem(
-                f"[{format_time(row['start'], True)} to {format_time(row['end'], True)}] "
-                f"{row['kind']}: {row['label']}{detail}{confidence}"
-            )
-            item.setData(START_ROLE, float(row["start"]))
-            item.setData(KIND_ROLE, str(row["kind"]))
-            item.setToolTip(json.dumps(metadata, indent=2, ensure_ascii=False) if metadata else "")
-            self.event_list.addItem(item)
-        if not rows and media_row["error"]:
-            item = QListWidgetItem(f"Indexer error: {media_row['error']}")
-            item.setData(KIND_ROLE, "error")
-            self.event_list.addItem(item)
-        self.event_list.setUpdatesEnabled(True)
-        if total > len(rows):
-            self.event_summary_label.setText(
-                f"Showing {len(rows):,} of {total:,} matching events. Refine the filter to reduce UI load."
-            )
-        else:
-            self.event_summary_label.setText(f"{total:,} matching events")
-
-    def _apply_event_filter(self, _kind: str) -> None:
-        self._reload_events()
-
-    def _queue_event_refresh(self, _text: str) -> None:
-        self.event_search_timer.start()
-
-    def _reload_events(self) -> None:
-        if self.current_media_id is None:
-            return
-        row = self.conn.execute(
-            "SELECT * FROM media WHERE id=?", (self.current_media_id,)
-        ).fetchone()
-        if row:
-            self._load_events(self.current_media_id, row)
-
-    def _find_transcript(self) -> None:
+    def _find_transcript(self):
         query = self.transcript_search.text().strip()
-        if not query:
+        if not query or self.transcript_view.find(query):
             return
-        if not self.transcript_view.find(query):
-            cursor = self.transcript_view.textCursor()
-            cursor.movePosition(cursor.MoveOperation.Start)
-            self.transcript_view.setTextCursor(cursor)
-            self.transcript_view.find(query)
+        # Continue through other pages, then wrap to the top of the current one.
+        original = self.transcript_page
+        pages = (len(self.transcript_segments) + SEGMENTS_PER_PAGE - 1) // SEGMENTS_PER_PAGE
+        needle = query.casefold()
+        for step in range(1, pages):
+            page = (original + step) % pages
+            start = page * SEGMENTS_PER_PAGE
+            if any(needle in row["text"].casefold() for row in self.transcript_segments[start:start + SEGMENTS_PER_PAGE]):
+                self._render_page(page)
+                if self.transcript_view.find(query):
+                    return
+        if original != self.transcript_page:
+            self._render_page(original)
+        cursor = self.transcript_view.textCursor()
+        cursor.movePosition(cursor.MoveOperation.Start)
+        self.transcript_view.setTextCursor(cursor)
+        self.transcript_view.find(query)
 
     def _seek_from_anchor(self, url: QUrl) -> None:
         text = url.toString()
@@ -1114,25 +2131,50 @@ class OphanimAVPlayer(QMainWindow):
             return
         self.player.set_time(int(start * 1000.0))
         if not self.player.is_playing():
-            self.player.play()
+            self._resume_playback()
             self.play_button.setText("Pause")
 
-    def _seek_from_item(self, item: QListWidgetItem) -> None:
+    def _seek_from_item(self, item: QModelIndex) -> None:
+        if self.stage.currentWidget() is self.photo_view:
+            return
+        mark = item.data(BOOKMARK_ROLE)
+        if mark:
+            self._jump_bookmark(mark)
+            return
         value = item.data(START_ROLE)
         if value is None:
             return
         self.player.set_time(int(float(value) * 1000.0))
         if not self.player.is_playing():
-            self.player.play()
+            self._resume_playback()
             self.play_button.setText("Pause")
 
     def _toggle_play(self) -> None:
+        if (self.fullscreen_state is None and self.selected_recording_path is not None
+                and self.selected_recording_path != self.current_path):
+            self._play_selected()
+            return
+        if self.current_path is None or self.stage.currentWidget() is self.photo_view:
+            return
         if self.player.is_playing():
             self.player.pause()
             self.play_button.setText("Play")
         else:
-            self.player.play()
-            self.play_button.setText("Pause")
+            self._resume_playback()
+
+    def _stop_playback(self):
+        self.player.stop()
+        self.timer.start()
+
+    def _resume_playback(self) -> None:
+        if self.player.get_state() in (vlc.State.Ended, vlc.State.Error):
+            self.player.stop()
+        self.player.play()
+        self.timer.start()
+
+    def _update_play_caption(self) -> None:
+        controls_current = self.selected_recording_path is None or self.selected_recording_path == self.current_path
+        self.play_button.setText("Pause" if controls_current and self.player.is_playing() else "Play")
 
     def _slider_pressed(self) -> None:
         self.seeking = True
@@ -1142,13 +2184,30 @@ class OphanimAVPlayer(QMainWindow):
         if length:
             self.player.set_time(int(length * self.position.value() / 1000.0))
         self.seeking = False
+        self._tick()
 
     def _set_rate(self) -> None:
         self.player.set_rate(float(self.rate.currentData() or 1.0))
 
     def _tick(self) -> None:
+        if self.current_path is None:
+            return
+        state = self.player.get_state()
+        if state == vlc.State.Error:
+            self.playback_label.setText(f"Could not play {self.current_path.name}")
         current_ms = max(0, self.player.get_time())
         length_ms = max(0, self.player.get_length())
+        self.position.set_duration(length_ms)
+        tick = (state, current_ms, length_ms)
+        if tick == self.last_tick:
+            return
+        self.last_tick = tick
+        self._update_play_caption()
+        if state in (vlc.State.Paused, vlc.State.Stopped, vlc.State.Ended, vlc.State.Error):
+            self.timer.stop()
+            self._reveal_controls()
+        if self.player is self.audio_player:
+            self._show_captions()
         current = current_ms / 1000.0
         length = length_ms / 1000.0
         self.time_label.setText(f"{format_time(current)} / {format_time(length)}")
@@ -1156,28 +2215,80 @@ class OphanimAVPlayer(QMainWindow):
             self.position.setValue(int(current_ms * 1000 / length_ms))
         if self.auto_skip.isChecked() and self.player.is_playing() and self.review_intervals:
             self._auto_skip(current)
-        if self.word_starts:
+        if self.has_sql_words:
+            word = self.conn.execute("""
+                SELECT start, end, word FROM transcript_words
+                WHERE media_id=? AND start<=? ORDER BY start DESC, id DESC LIMIT 1
+            """, (self.current_media_id, current)).fetchone()
+        elif self.word_starts:
             index = bisect_right(self.word_starts, current) - 1
-            if index != self.active_word_index and 0 <= index < len(self.word_records):
-                self.active_word_index = index
-                word = self.word_records[index]
-                self.statusBar().showMessage(
-                    f"Word: {str(word['word']).strip()}  "
-                    f"{format_time(float(word['start']), True)} to {format_time(float(word['end']), True)}"
-                )
+            word = self.word_records[index] if index >= 0 else None
+        else:
+            word = None
+        if word is not None and self.active_word_index != word["start"]:
+            self.active_word_index = word["start"]
+            self.statusBar().showMessage(
+                f"Word: {str(word['word']).strip()}  "
+                f"{format_time(float(word['start']), True)} to {format_time(float(word['end']), True)}"
+            )
 
     def _auto_skip(self, current: float) -> None:
+        next_bookmark = None
+        for mark in self.bookmarks:
+            position = mark.position_us / 1_000_000
+            if position - 5 <= current <= position + 8:
+                return
+            if position - 5 > current:
+                next_bookmark = position - 5
+                break
         for interval in self.review_intervals:
             if float(interval["start"]) <= current <= float(interval["end"]):
                 return
             if float(interval["start"]) > current:
-                self.player.set_time(int(float(interval["start"]) * 1000.0))
+                target = float(interval["start"])
+                if next_bookmark is not None:
+                    target = min(target, next_bookmark)
+                self.player.set_time(round(target * 1000.0))
                 return
 
-    def _load_outputs(self, work_dir: Path) -> None:
+    def _preview_ready(self):
+        if not self.current_work_dir or not self.current_path or self.current_path.suffix.lower() not in VIDEO_EXTENSIONS:
+            return False
+        preview = self.current_work_dir / "annotated-preview.mp4"
+        return preview != self.opened_playback_path and preview.is_file()
+
+    def _check_preview(self):
+        ready = self._preview_ready()
+        if ready != self.load_preview_button.isEnabled():
+            self.load_preview_button.setEnabled(ready)
+            self.loaded_tabs.discard(2)
+            if self.details.currentIndex() == 2:
+                self._load_detail_tab(2)
+        if ready and self.use_preview.isChecked() and self.auto_load_preview.isChecked():
+            self._load_finished_preview()
+
+    def _load_finished_preview(self):
+        if self._preview_ready():
+            with QSignalBlocker(self.use_preview):
+                self.use_preview.setChecked(True)
+            self._reload_current_at_same_time()
+
+    def _load_outputs(self) -> None:
         self.output_list.clear()
+        work_dir = self.current_work_dir
+        if not work_dir:
+            return
+        files = list(OUTPUT_FILES)
+        for key, (title, tracks) in self.captions.choices.items():
+            if key == "original" or len(tracks) != 1:
+                continue
+            path = tracks[0].path
+            if path and path.parent == work_dir and path.name.startswith("translation."):
+                files.append((f"{title} captions", path.name))
+                if path.with_suffix(".vtt").is_file():
+                    files.append((f"{title} WebVTT", path.with_suffix(".vtt").name))
         self.output_list.setUpdatesEnabled(False)
-        for label, filename in OUTPUT_FILES:
+        for label, filename in files:
             path = work_dir / filename
             state = "READY" if path.is_file() else "PENDING"
             item = QListWidgetItem(f"[{state}] {label}\n{path}")
@@ -1189,10 +2300,6 @@ class OphanimAVPlayer(QMainWindow):
         self.output_list.setUpdatesEnabled(True)
         subtitle = work_dir / "transcript.srt"
         self.copy_caption_button.setEnabled(subtitle.is_file())
-        self.open_caption_dir_button.setEnabled(work_dir.is_dir())
-        self.caption_label.setText(
-            f"Captions: {subtitle}" if subtitle.is_file() else f"Captions pending: {subtitle}"
-        )
 
     def _open_output_item(self, item: QListWidgetItem) -> None:
         path = Path(str(item.data(OUTPUT_PATH_ROLE) or ""))
@@ -1207,10 +2314,6 @@ class OphanimAVPlayer(QMainWindow):
             QApplication.clipboard().setText(str(subtitle))
             self.statusBar().showMessage(f"Copied caption path: {subtitle}", 5000)
 
-    def _open_caption_directory(self) -> None:
-        if self.current_work_dir and self.current_work_dir.is_dir():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.current_work_dir)))
-
     def _open_external_vlc(self) -> None:
         if self.current_path is None:
             return
@@ -1220,9 +2323,12 @@ class OphanimAVPlayer(QMainWindow):
             return
         playback_path = self.opened_playback_path or self.current_path
         command = [executable]
-        if self.current_work_dir:
-            subtitle = self.current_work_dir / "transcript.srt"
-            if subtitle.is_file():
+        if self.captions.button.isChecked():
+            _, tracks = self.captions.choices.get(self.captions.current, ("", []))
+            subtitle = tracks[-1].path if tracks else None
+            if self.captions.current == "original" and self.current_work_dir:
+                subtitle = self.current_work_dir / "transcript.srt"
+            if subtitle and subtitle.is_file():
                 command.append(f"--sub-file={subtitle}")
         command.append(str(playback_path))
         try:
@@ -1245,23 +2351,81 @@ class OphanimAVPlayer(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.current_work_dir)))
 
     def closeEvent(self, event) -> None:
-        self.player.stop()
-        self.player.release()
+        self.closing = True
+        self.event_search_timer.stop()
+        self.controls_timer.stop()
+        self.settings.setValue("reviewSplitter", self.fullscreen_state[2] if self.fullscreen_state
+                               else self.review_splitter.saveState())
+        self.speech_timer.stop()
+        QApplication.instance().removeEventFilter(self)
+        if self.import_worker is not None and self.import_worker.isRunning():
+            self.import_worker.requestInterruption()
+            self.import_worker.wait()
+        if self.catalog_reader is not None:
+            self.catalog_reader.finished.disconnect(self._catalog_loaded)
+            self.catalog_reader.wait()
+        self.search_timer.stop()
+        self.timer.stop()
+        self.refresh_timer.stop()
+        self.editor.shutdown()
+        self.video_transport.detach()
+        self.audio_player.stop()
+        self.audio_player.release()
         self.vlc_instance.release()
         self.conn.close()
         super().closeEvent(event)
 
 
 def main() -> int:
-    derived = Path(os.environ.get("OPHANIM_AV_DERIVED", "./derived")).expanduser().resolve()
-    db_path = derived / "catalog.sqlite3"
-    if not db_path.is_file():
-        print(f"Database does not exist: {db_path}", file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(description="OphanimAV review player")
+    opening = parser.add_mutually_exclusive_group()
+    opening.add_argument("--select-file", type=Path, help="Select this recording in the library")
+    opening.add_argument("--retry-transcript", type=Path, help="Re-run local transcription for this recording")
+    opening.add_argument("--analyze-file", type=Path, help="Open the local studio analysis choices for this file")
+    add_inspection_arguments(parser)
+    headless_options = {"--inspect-" + kind for kind in INSPECTIONS} | {"-h", "--help"}
+    if any(arg.partition("=")[0] in headless_options for arg in sys.argv[1:]):
+        return run_requested_inspection(parser.parse_args()) or 0
     app = QApplication(sys.argv)
-    window = OphanimAVPlayer(db_path)
+    args = parser.parse_args(app.arguments()[1:])
+    derived = Path(os.environ.get("OPHANIM_AV_DERIVED", "./derived")).expanduser().resolve()
+    if args.analyze_file:
+        path = args.analyze_file.expanduser().resolve()
+        if not path.is_file() or path.suffix.lower() not in LIBRARY_EXTENSIONS:
+            parser.error("--analyze-file requires a supported local image, audio file or video")
+    if args.retry_transcript:
+        retry_path = args.retry_transcript.expanduser().resolve()
+        if not retry_path.is_file() or retry_path.suffix.lower() not in MEDIA_EXTENSIONS:
+            parser.error("--retry-transcript requires a local audio or video file")
+    selected = args.select_file or args.retry_transcript
+    window = OphanimAVPlayer(derived / "catalog.sqlite3", selected.expanduser().resolve() if selected else None)
     window.show()
-    return app.exec()
+    if args.retry_transcript:
+        QTimer.singleShot(0, lambda: window._index_file(retry_path, retry=True, interactive=False))
+    if args.analyze_file:
+        QTimer.singleShot(0, lambda: window._drop_options([path]))
+    interrupted = False
+    def mark_interrupted(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+
+    def check_interrupt():
+        if interrupted:
+            timer.stop()
+            for dialog in app.topLevelWidgets():
+                if isinstance(dialog, QDialog):
+                    dialog.reject()
+            window.close()
+
+    previous = signal.signal(signal.SIGINT, mark_interrupted)
+    timer = QTimer(app, interval=150)
+    timer.timeout.connect(check_interrupt)
+    timer.start()
+    try:
+        return app.exec()
+    finally:
+        # Terminal repeats can still arrive during libVLC and Qt finalization.
+        signal.signal(signal.SIGINT, signal.SIG_IGN if interrupted else previous)
 
 
 if __name__ == "__main__":

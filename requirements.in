@@ -8,6 +8,7 @@ accelerate
 python-vlc
 PySide6
 pyannote.audio
+sherpa-onnx==2.0.4
 rich
 tqdm
 pyyaml
