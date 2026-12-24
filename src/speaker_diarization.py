@@ -16,6 +16,10 @@ SEGMENT_SHA = "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079"
 ARCHIVE_SHA = "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488"
 EMBED_SHA = "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b"
 THRESHOLD = 0.80
+VECTOR_SIZE = 256
+MIN_SAMPLE_MS = 1200
+MAX_SAMPLE_MS = 8000
+SAMPLE_RATE = 16000
 
 
 def verify_models():
@@ -95,11 +99,56 @@ def analyze(path, progress):
     return {"model": model, "turns": turns}
 
 
+def voice_vectors(path, spans, output, progress):
+    """Decode once, retaining only one non-overlapping speech sample at a time."""
+    import numpy as np
+    import sherpa_onnx as sherpa
+
+    verify_models()
+    extractor = sherpa.SpeakerEmbeddingExtractor(sherpa.SpeakerEmbeddingExtractorConfig(
+        model=str(MODELS / EMBEDDING), num_threads=2))
+    if extractor.dim != VECTOR_SIZE:
+        raise ValueError("Unexpected voice model dimensions.")
+    command = ["ffmpeg", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file,pipe",
+               "-i", str(path), "-map", "0:a:0", "-vn", "-ar", str(SAMPLE_RATE),
+               "-ac", "1", "-f", "f32le", "pipe:1"]
+    samples_per_ms = SAMPLE_RATE // 1000
+    bytes_per_ms = samples_per_ms * np.dtype("<f4").itemsize
+    position = 0
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            for index, (start, end) in enumerate(spans):
+                if not position <= start < end <= start + MAX_SAMPLE_MS:
+                    raise ValueError("Invalid voice sample interval.")
+                while position < start:
+                    step = min(start - position, 10000)
+                    if not proc.stdout.read(step * bytes_per_ms):
+                        break
+                    position += step
+                samples = np.frombuffer(proc.stdout.read((end - start) * bytes_per_ms), dtype="<f4")
+                position = end
+                vector = np.zeros(VECTOR_SIZE, dtype="<f4")
+                if len(samples) >= samples_per_ms * MIN_SAMPLE_MS and np.max(np.abs(samples)) > 1e-5:
+                    stream = extractor.create_stream()
+                    stream.accept_waveform(SAMPLE_RATE, samples)
+                    stream.input_finished()
+                    if extractor.is_ready(stream):
+                        vector[:] = extractor.compute(stream)
+                output.write(vector.tobytes())
+                progress(index + 1, len(spans))
+            if proc.poll() not in (None, 0):
+                raise ValueError("Could not decode speech for matching.")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     task = parser.add_mutually_exclusive_group(required=True)
     task.add_argument("--install-models", action="store_true")
     task.add_argument("--recording", type=Path)
+    task.add_argument("--voice-samples", type=Path, help="Read isolated time ranges from stdin for local matching")
     args = parser.parse_args()
     if args.install_models:
         install_models()
@@ -110,6 +159,9 @@ def main():
         return 0
 
     try:
+        if args.voice_samples:
+            voice_vectors(args.voice_samples, json.load(sys.stdin), sys.stdout.buffer, progress)
+            return
         result = analyze(args.recording, progress)
     except (ValueError, OSError, ImportError, RuntimeError) as error:
         sys.exit(f"Speaker analysis failed. {error}")

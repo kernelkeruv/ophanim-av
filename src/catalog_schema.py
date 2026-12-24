@@ -99,6 +99,14 @@ def init_review(conn):
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY(path, size_bytes, mtime_ns)
         );
+        CREATE TABLE IF NOT EXISTS review_voice_cache (
+            path TEXT NOT NULL, size_bytes INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
+            model TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+            embedding BLOB NOT NULL,
+            PRIMARY KEY(path, size_bytes, mtime_ns, model, start_ms, end_ms),
+            FOREIGN KEY(path, size_bytes, mtime_ns)
+                REFERENCES review_speakers(path, size_bytes, mtime_ns) ON DELETE CASCADE
+        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS review_bookmarks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             path TEXT NOT NULL,

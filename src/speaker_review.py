@@ -55,6 +55,15 @@ class SpeakerReview:
     turns: list[Turn]
     names: dict[int, str] = field(default_factory=dict)
     revision: int = 0
+    voice_set: str = ""
+    learning: bool = True
+    colours: dict[int, int] = field(default_factory=dict)
+
+    def __post_init__(self):
+        # An older review can already have gaps. Give its first active voice
+        # the first swatch, then keep each swatch through subsequent merges.
+        if not self.colours:
+            self.colours = {n: i for i, n in enumerate(self.groups, 1)}
 
     @classmethod
     def from_analysis(cls, result, rows=()):
@@ -90,13 +99,14 @@ class SpeakerReview:
     def groups(self):
         return sorted({t.speaker for t in self.turns if t.speaker})
 
+    @property
+    def labels(self):
+        """Compact display numbers. Storage IDs never change when another group disappears."""
+        return {n: f"Speaker {i}" + (f" · {self.names[n]}" if self.names.get(n) else "")
+                for i, n in enumerate(self.groups, 1)}
+
     def label(self, number):
-        if number == 0:
-            return "Unassigned"
-        label = f"Speaker {number}"
-        if number in self.names:
-            label += f" · {self.names[number]}"
-        return label
+        return self.labels.get(number, "Unassigned")
 
     def examples(self, number):
         indices = [i for i, t in enumerate(self.turns) if t.speaker == number]
@@ -121,6 +131,7 @@ class SpeakerReview:
             raise ValueError("Choose two different speakers.")
         if source in self.names:
             self.names.setdefault(target, self.names.pop(source))
+        self.colours.pop(source, None)
         for turn in self.turns:
             if turn.speaker == source:
                 turn.speaker = target
@@ -131,9 +142,14 @@ class SpeakerReview:
         elif number != 0 and number not in self.groups:
             raise ValueError("Choose a speaker for this passage.")
         turn = self.turns[index]
+        previous = turn.speaker
         turn.speaker = number
         turn.confirmed = True
+        if previous != number and previous not in self.groups:
+            self.names.pop(previous, None)
+            self.colours.pop(previous, None)
         if new_name is not None:
+            self.colours[number] = max(self.colours.values(), default=0) + 1
             self.name(number, new_name)
 
     def split(self, index, at):
@@ -150,8 +166,9 @@ class SpeakerReview:
         self.turns.insert(insert, tail)
         return insert
 
-    def transcript_labels(self, rows):
+    def transcript_speakers(self, rows):
         labels = {}
+        speakers = self.labels
         for start, end, _, hits in overlaps(self.turns, speech_cues(rows)):
             by_speaker = {}
             for i in hits:
@@ -159,10 +176,22 @@ class SpeakerReview:
                 if turn.speaker or turn.confirmed:
                     by_speaker[turn.speaker] = by_speaker.get(turn.speaker, True) and turn.confirmed
             if by_speaker:
-                labels[start, end] = " / ".join(
-                    (self.names.get(n) or self.label(n)) + (" · confirmed" if confirmed else " · suggested")
-                    if n else "Unclear / no speech" for n, confirmed in by_speaker.items())
+                labels[start, end] = [
+                    (self.colours.get(n, 0), (self.names.get(n) or speakers[n]) + (" · confirmed" if confirmed else " · suggested")
+                     if n else "Unclear / no speech") for n, confirmed in by_speaker.items()]
         return labels
+
+    def transcript_labels(self, rows):
+        return {key: " / ".join(text for _, text in people)
+                for key, people in self.transcript_speakers(rows).items()}
+
+
+def decode_review(payload, revision):
+    data = json.loads(payload)
+    return SpeakerReview(data["model"], [Turn(**t) for t in data["turns"]],
+                         {int(n): name for n, name in data["names"].items()}, revision,
+                         data.get("voice_set", ""), data.get("learning", True),
+                         {int(n): slot for n, slot in data.get("colours", {}).items()})
 
 
 def load_review(conn, key):
@@ -171,14 +200,13 @@ def load_review(conn, key):
     """, key).fetchone()
     if row is None:
         return None
-    data = json.loads(row[0])
-    return SpeakerReview(data["model"], [Turn(**t) for t in data["turns"]],
-                         {int(n): name for n, name in data["names"].items()}, row[1])
+    return decode_review(row[0], row[1])
 
 
 def save_review(conn, key, review):
     payload = json.dumps({"model": review.model, "turns": [asdict(t) for t in review.turns],
-                          "names": review.names}, ensure_ascii=False, allow_nan=False)
+                          "names": review.names, "voice_set": review.voice_set,
+                          "learning": review.learning, "colours": review.colours}, ensure_ascii=False, allow_nan=False)
     with conn:
         if review.revision == 0:
             result = conn.execute("""
@@ -192,4 +220,6 @@ def save_review(conn, key, review):
             """, (payload, *key, review.revision))
         if not result.rowcount:
             raise ValueError("This review changed in another window. Reopen Confirm speakers.")
+        if not review.learning:
+            conn.execute("DELETE FROM review_voice_cache WHERE path=? AND size_bytes=? AND mtime_ns=?", key)
     review.revision += 1

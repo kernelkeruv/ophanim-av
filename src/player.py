@@ -47,7 +47,7 @@ from catalog_schema import IMAGE_EXTENSIONS, LIBRARY_EXTENSIONS, MEDIA_EXTENSION
 from file_actions import copy_paths, file_menu
 from review_bookmarks import (BookmarkDialog, BookmarkTimeline, delete_bookmark,
                               load_bookmarks, save_bookmark, source_key)
-from review_theme import ThemeMenu
+from review_theme import ThemeMenu, voice_colour
 from review_timeline import DetectionBands, LANES, lane_for
 from review_video import ReviewVideo
 from review_captions import CaptionControls
@@ -990,7 +990,7 @@ class OphanimAVPlayer(QMainWindow):
         if self.speaker_key and self.transcript_segments:
             review = load_review(self.conn, self.speaker_key)
             if review:
-                self.speaker_labels = review.transcript_labels(self.transcript_segments)
+                self.speaker_labels = review.transcript_speakers(self.transcript_segments)
 
     def _reload_bookmarks(self, refresh=False):
         marks = load_bookmarks(self.conn, self.bookmark_key) if self.bookmark_key else []
@@ -2108,8 +2108,12 @@ class OphanimAVPlayer(QMainWindow):
             segment_words = words_by_segment.get(start, [])
             meta_parts = []
             speaker = self.speaker_labels.get((round(start * 1000), round(segment["end"] * 1000)))
-            if speaker or segment["speaker"]:
-                meta_parts.append(html.escape(speaker or f"{segment['speaker']} · suggested"))
+            if speaker:
+                meta_parts.append(" / ".join(
+                    f'<span style="color: {voice_colour(n, self.theme)}">{html.escape(label)}</span>'
+                    for n, label in speaker))
+            elif segment["speaker"]:
+                meta_parts.append(html.escape(f"{segment['speaker']} · suggested"))
             if segment["sentiment_label"]:
                 score = float(segment["sentiment_score"] or 0.0)
                 meta_parts.append(f"{html.escape(str(segment['sentiment_label']))} {score:.2f}")

@@ -1,4 +1,5 @@
 """Appearance preferences for the review player, independent of media and catalog."""
+from functools import lru_cache
 from string import Template
 
 from PySide6.QtGui import QActionGroup, QColor, QIcon, QPalette, QPixmap
@@ -24,6 +25,31 @@ def luminance(colour):
 def contrast(a, b):
     lo, hi = sorted((luminance(a), luminance(b)))
     return (hi + .05) / (lo + .05)
+
+
+@lru_cache(maxsize=2048)
+def _voice_colour(number, base, alternate, text):
+    # Start with sky, blue, indigo and turquoise, then spread beyond the blues.
+    # Stable palette slots preserve a voice's colour when its number changes.
+    hues = (196, 213, 235, 171, 33, 326, 143, 272, 6, 52, 295, 90)
+    cycle, slot = divmod(number - 1, len(hues))
+    hue = (hues[slot] + cycle * 137.508) % 360
+    saturation = (.86, .81, .65, .72, .68)[(slot + cycle) % 5]
+    lightness = (.76, .67, .56, .63)[(slot + cycle) % 4]
+    if luminance(base) > .5:
+        lightness = 1 - lightness
+    swatch = QColor.fromHslF(hue / 360, saturation, lightness).name()
+    for step in range(41):
+        colour = _mix(swatch, text, step / 40)
+        if min(contrast(colour, base), contrast(colour, alternate)) >= 4.5:
+            return colour
+    return text
+
+
+def voice_colour(number, theme):
+    if not number:
+        return theme["muted"]
+    return _voice_colour(number, theme["base"], theme["alternate"], theme["text"])
 
 
 def theme_colours(key, custom=DEFAULT_COLOUR):
