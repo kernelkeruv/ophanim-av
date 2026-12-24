@@ -75,6 +75,8 @@ Choose **Transcript → Confirm speakers…**. The first pass groups voices loca
 4. **Confirm the speaker.** Listen and choose a voice, **New speaker…** or **Unclear / no speech**. Click **Confirm & next** or press **Ctrl+Enter**. Naming or merging a group leaves its unconfirmed passages open for review.
 5. **Correct a decision.** Reassign the passage and confirm again, or choose **Undo confirmation** to remove it as a reference example. If a voice changes mid-passage, pause at the change and choose **Split here**. The new line changes later passage numbers.
 
+Choose **Speaker files… → Speaker-labelled transcript → Open file** to read the full timestamped text with your saved names. You can also open the **Files** tab and double-click **Speaker-labelled transcript**. Save any name you are typing with **Enter** first.
+
 ### Learning from confirmations
 
 **Learn from confirmations** is on by default. The player prepares voice features in the background and caches them locally. It uses up to eight seconds of isolated speech per passage and skips stretches shorter than 1.2 seconds. Only confirmed speaker assignments supply reference examples. Corrections and merges update the comparisons. Whisper's model and the transcript words stay unchanged.
@@ -112,15 +114,23 @@ Review captions and interactive boxes are display overlays. An annotated preview
 
 ## Files and inspection
 
-Open **Files** for exact paths or **Analysis folder** to browse the results. Availability depends on the stages you ran.
+In **Files**, select a subtitle or transcript and choose **Export selected…** to save a new copy. Double-click to open it, or use **Show in folder** to locate it. Right-click a file for the same actions and **Copy path**. You can also right-click a library filename or the transcript and choose **Subtitle and transcript files**. Right-click **CC** to reach the files for the playing recording.
 
 | Result | Files |
 | --- | --- |
 | Captions and text | `transcript.srt`, `transcript.vtt`, `transcript.txt`, `transcript.json` |
+| Speaker-labelled text and captions | `transcript.speakers.txt`, `transcript.speakers.srt`, `transcript.speakers.vtt` |
+| Speaker passage times and decisions | `speaker-turns.json` with each split, current group, name and confirmation status |
 | Translations | `translation.en.srt`, `translation.de.vtt` and matching `.meta.json` records |
 | Visual review | `annotated-preview.mp4`, `detected-image.jpg`, `object-index.json`, `av-context-index.json` |
 | Audio events | `sound-index.json` |
 | Full indexing pass | `manifest.json`, `review-intervals.json`, `performance-metrics.json` |
+
+Speaker files reflect saved renames, merges and corrections. **Confirmed** and **suggested** distinguish reviewed assignments from estimates. **Unassigned** marks speech with no match. When a subtitle spans multiple voices, their labels share one cue. Use the passage JSON for exact split times. Confirming a speaker leaves the transcribed words unchanged.
+
+The file list includes matching SRT and WebVTT files beside the recording, manually loaded files, current translations and bilingual SRTs. For an embedded text stream, play the original video, right-click **CC** and choose the track to extract as SRT. Image-based subtitles require OCR.
+
+Opening the file list prepares local copies under `review-files/` beside the catalog. New edits can create a new snapshot. Earlier copies and original files stay intact. Exports default to `exports/` beside the catalog. You can choose another destination. The catalog remembers exported paths and lists the copies while their size and modification time still match. Speaker files can contain personal names.
 
 **Open in VLC** passes the current source or preview and the selected subtitle file when available. In bilingual mode, VLC receives the translation.
 

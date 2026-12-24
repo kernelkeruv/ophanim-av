@@ -86,6 +86,11 @@ def init_review(conn):
             path TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS review_pruned (path TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS review_exports (
+            path TEXT NOT NULL, size_bytes INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
+            output_path TEXT NOT NULL, output_size INTEGER NOT NULL, output_mtime_ns INTEGER NOT NULL,
+            PRIMARY KEY(path, size_bytes, mtime_ns, output_path)
+        );
         CREATE TABLE IF NOT EXISTS review_dates (
             path TEXT PRIMARY KEY, day TEXT NOT NULL
         );

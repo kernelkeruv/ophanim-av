@@ -32,9 +32,10 @@ def milliseconds(stamp):
 
 
 class CaptionTrack:
-    def __init__(self, path=None, *, rows=()):
+    def __init__(self, path=None, *, rows=(), text=""):
         self.path = path
-        text = path.read_text(encoding="utf-8-sig", errors="replace") if path else ""
+        if path:
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
         cues = [(round(r["start"] * 1000), round(r["end"] * 1000), r["text"].strip())
                 for r in rows if r["end"] > r["start"] and r["text"].strip()]
         for start, end, words in CUE.findall(text):
@@ -53,11 +54,13 @@ class CaptionTrack:
 def available_tracks(source, work, catalog=()):
     """Skip outdated translations after a transcript is replaced or edited."""
     original = work / "transcript.srt" if work else None
-    if (original and original.is_file()) or catalog:
+    if catalog or (original and original.is_file() and original.stat().st_size):
         metadata = language_metadata(work)
         code = "mixed" if metadata.get("requested_language") == "mixed" else metadata.get("language")
         title = "Original · " + language_name(code) if code else "Original"
         yield "original", title, None if catalog else original
+    elif work and (work / "transcript.vtt").is_file():
+        yield "original", "Original", work / "transcript.vtt"
     for suffix in (".srt", ".vtt"):
         sidecar = source.with_suffix(suffix)
         if sidecar.is_file() and sidecar != original:
@@ -83,6 +86,8 @@ def available_tracks(source, work, catalog=()):
 class CaptionControls(QWidget):
     changed = Signal()
     transcribe = Signal()
+    filesRequested = Signal(object)
+    tracksChanged = Signal()
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -97,9 +102,11 @@ class CaptionControls(QWidget):
         self.button.setToolTip("Show or hide subtitles (C)")
         self.selector = QToolButton()
         self.selector.setObjectName("captionChoice")
-        self.selector.setToolTip("Choose subtitle language, load SRT or VTT, or create subtitles")
+        self.selector.setToolTip("Choose or load subtitles. Right-click to open, locate or export files.")
         self.selector.setPopupMode(QToolButton.InstantPopup)
         self.menu = QMenu(self)
+        self.file_menu = QMenu("Subtitle and transcript files", self)
+        self.file_menu.aboutToShow.connect(lambda: self.filesRequested.emit(self.file_menu))
         self.selector.setMenu(self.menu)
         self.selector.setMaximumWidth(210)
         layout = QHBoxLayout(self)
@@ -108,6 +115,7 @@ class CaptionControls(QWidget):
         layout.addWidget(self.button)
         layout.addWidget(self.selector)
         self.button.clicked.connect(self._toggle)
+        self.external = {}
         self.reset(None, None)
 
     def _toggle(self):
@@ -120,6 +128,8 @@ class CaptionControls(QWidget):
 
     def reset(self, source, work, preferred=None, *, embedded=False, catalog=()):
         same = source == self.source
+        if not same:
+            self.external.clear()
         previous = self.current if same else None
         enabled = self.button.isChecked() if same else True
         self.source = source
@@ -141,6 +151,7 @@ class CaptionControls(QWidget):
                         self.choices["both-" + code] = ("Both · " + name, [base, track])
             except OSError:
                 pass
+            self.choices.update(self.external)
         if embedded:
             self.choices["embedded"] = ("Embedded subtitles", [])
         self.current = next((key for key in (preferred, previous) if key in self.choices),
@@ -158,6 +169,7 @@ class CaptionControls(QWidget):
                 self.button.setChecked(True)
             self._refresh_menu()
             self.changed.emit()
+            self.tracksChanged.emit()
 
     def _refresh_menu(self):
         self.menu.clear()
@@ -169,6 +181,7 @@ class CaptionControls(QWidget):
             action.triggered.connect(lambda checked=False, k=key: self.select(k))
         if self.choices:
             self.menu.addSeparator()
+        self.menu.addMenu(self.file_menu)
         self.menu.addAction("Load subtitles…", self._load)
         self.menu.addAction("Transcribe / translate…", lambda: self.transcribe.emit())
         self.selector.setText(self.choices[self.current][0] if self.current else "Subtitles…")
@@ -191,8 +204,10 @@ class CaptionControls(QWidget):
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Could not load subtitles", str(error))
             return
-        self.choices[path] = (track.path.name, [track])
+        self.external[path] = (track.path.name, [track])
+        self.choices[path] = self.external[path]
         self.select(path)
+        self.tracksChanged.emit()
 
     def at(self, ms):
         if not self.button.isChecked() or self.current is None:

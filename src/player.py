@@ -51,6 +51,7 @@ from review_theme import ThemeMenu, voice_colour
 from review_timeline import DetectionBands, LANES, lane_for
 from review_video import ReviewVideo
 from review_captions import CaptionControls
+from subtitle_files import Output, SubtitleFiles, file_actions as output_actions, open_local
 from review_languages import LanguageDialog, LanguageOptions, index_launcher
 from speech_languages import language_metadata
 from review_speakers import confirm_speakers
@@ -171,12 +172,8 @@ BOOKMARK_ROLE = START_ROLE + 1
 SEGMENTS_PER_PAGE = 35
 ARROW_STEPS = {0: "One frame (pause)", 1: "1 second", 5: "5 seconds", 10: "10 seconds", 30: "30 seconds"}
 MAX_EVENTS_PER_VIEW = max(100, int(os.environ.get("OPHANIM_AV_UI_EVENT_LIMIT", "1500")))
-OUTPUT_PATH_ROLE = START_ROLE + 4
+OUTPUT_ROLE = START_ROLE + 4
 OUTPUT_FILES = (
-    ("SRT captions", "transcript.srt"),
-    ("WebVTT captions", "transcript.vtt"),
-    ("Plain transcript", "transcript.txt"),
-    ("Transcript JSON", "transcript.json"),
     ("Object and motion preview", "annotated-preview.mp4"),
     ("Object events", "object-events.json"),
     ("Motion intervals", "motion-intervals.json"),
@@ -584,6 +581,12 @@ class OphanimAVPlayer(QMainWindow):
         self.video_transport.media.tracksChanged.connect(self._embedded_tracks)
         self.captions.changed.connect(self._show_captions)
         self.captions.transcribe.connect(lambda: self._language_dialog(self.current_path))
+        self.captions.filesRequested.connect(self._subtitle_menu)
+        self.captions.tracksChanged.connect(self._refresh_files)
+        for control in (self.captions.button, self.captions.selector):
+            control.setContextMenuPolicy(Qt.CustomContextMenu)
+            control.customContextMenuRequested.connect(
+                lambda pos, widget=control: self._caption_context_menu(widget.mapToGlobal(pos)))
         self.video_frame.setContextMenuPolicy(Qt.CustomContextMenu)
         self.video_frame.customContextMenuRequested.connect(self._video_menu)
         self.video_frame.edited.connect(self._update_video_tools)
@@ -723,6 +726,8 @@ class OphanimAVPlayer(QMainWindow):
         self.transcript_view = QTextBrowser()
         self.transcript_view.setOpenLinks(False)
         self.transcript_view.anchorClicked.connect(self._seek_from_anchor)
+        self.transcript_view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.transcript_view.customContextMenuRequested.connect(self._transcript_menu)
         right_layout.addWidget(self.transcript_view)
         self.empty_transcript = QWidget()
         empty_layout = QVBoxLayout(self.empty_transcript)
@@ -788,17 +793,40 @@ class OphanimAVPlayer(QMainWindow):
         files = QWidget()
         file_layout = QVBoxLayout(files)
         file_actions = QHBoxLayout()
-        self.copy_caption_button = QPushButton("Copy SRT path")
-        self.copy_caption_button.clicked.connect(self._copy_caption_path)
+        self.copy_output_button = QPushButton("Copy path")
+        self.copy_output_button.setEnabled(False)
+        self.copy_output_button.clicked.connect(self._copy_output_path)
+        self.export_button = QPushButton("Export selected…")
+        self.export_button.setEnabled(False)
+        self.export_button.clicked.connect(self._export_selected)
         self.load_preview_button = QPushButton("Load finished AI preview")
         self.load_preview_button.clicked.connect(self._load_finished_preview)
         self.auto_load_preview = QCheckBox("Switch when preview finishes")
-        for widget in (self.copy_caption_button, self.load_preview_button, self.auto_load_preview):
+        for widget in (self.export_button, self.copy_output_button, self.load_preview_button, self.auto_load_preview):
             file_actions.addWidget(widget)
+        self.subtitle_files = None
         self.output_list = QListWidget()
+        self.output_list.setAlternatingRowColors(True)
+        self.output_list.setSpacing(2)
+        self.output_list.setTextElideMode(Qt.ElideMiddle)
+        self.output_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.output_path = QLineEdit()
+        self.output_path.setReadOnly(True)
+        self.output_path.setAccessibleName("Selected file path")
+        self.output_path.setPlaceholderText("Select a file to see its location")
+        self.reveal_button = QPushButton("Show in folder")
+        self.reveal_button.setEnabled(False)
+        self.reveal_button.clicked.connect(self._reveal_output)
+        self.output_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.output_list.customContextMenuRequested.connect(self._output_menu)
+        self.output_list.currentItemChanged.connect(self._output_selected)
         self.output_list.itemDoubleClicked.connect(self._open_output_item)
         file_layout.addLayout(file_actions)
         file_layout.addWidget(self.output_list)
+        location = QHBoxLayout()
+        location.addWidget(self.output_path, 1)
+        location.addWidget(self.reveal_button)
+        file_layout.addLayout(location)
         self.details.addTab(files, "Files")
         self.details.currentChanged.connect(self._load_detail_tab)
         self.details.setMinimumHeight(120)
@@ -982,6 +1010,7 @@ class OphanimAVPlayer(QMainWindow):
             confirm_speakers(self, self.current_path, self.conn, self.current_media_id)
             self._speaker_labels()
             self._render_page(self.transcript_page)
+            self._refresh_files()
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as error:
             QMessageBox.warning(self, "Could not review speakers", str(error))
 
@@ -1329,6 +1358,9 @@ class OphanimAVPlayer(QMainWindow):
                          label_actions=lambda submenu: self._label_actions(submenu, records),
                          analyze=lambda: self._drop_options([Path(r.path) for r in records], timeline=True),
                          open_file=lambda: self._open_record(row))
+        if len(records) == 1 and row.kind in ("Audio", "Video"):
+            files = menu.addMenu("Subtitle and transcript files")
+            files.aboutToShow.connect(lambda: self._subtitle_menu(files, row=row))
         try:
             menu.exec(position)
         finally:
@@ -1449,7 +1481,6 @@ class OphanimAVPlayer(QMainWindow):
         self.analyze_button.setEnabled(self.current_path is not None and self.speech_job is None)
         self.full_button.setEnabled(self.current_path is not None)
         self.external_vlc_button.setEnabled(self.current_path is not None)
-        self.copy_caption_button.setEnabled(bool(self.current_work_dir and (self.current_work_dir / "transcript.srt").is_file()))
         self.load_preview_button.setEnabled(self._preview_ready())
         self.organize_button.setEnabled(bool(selection))
         self.play_selected.setEnabled(single)
@@ -1973,6 +2004,7 @@ class OphanimAVPlayer(QMainWindow):
         self.transcript_nav.hide()
         self.detection_summary.hide()
         self.events.set_events([])
+        self.subtitle_files = None
         self.output_list.clear()
         self.event_summary_label.clear()
 
@@ -1982,7 +2014,7 @@ class OphanimAVPlayer(QMainWindow):
             self._load_detail_tab(1)
 
     def _load_detail_tab(self, tab):
-        if tab in self.loaded_tabs or not self.current_path or (tab == 0 and self.current_media_id is None):
+        if (tab in self.loaded_tabs and tab != 2) or not self.current_path or (tab == 0 and self.current_media_id is None):
             return
         if tab == 0:
             self._load_transcript(self.current_media_id, self.current_work_dir)
@@ -2320,46 +2352,151 @@ class OphanimAVPlayer(QMainWindow):
                 self.use_preview.setChecked(True)
             self._reload_current_at_same_time()
 
-    def _load_outputs(self) -> None:
+    def _refresh_files(self):
+        if self.details.currentIndex() == 2:
+            self._load_outputs()
+
+    def _recording_files(self, row=None):
+        path = Path(row.path) if row else self.current_path
+        if not path or path.suffix.lower() not in MEDIA_EXTENSIONS:
+            return None
+        try:
+            if path == self.current_path:
+                return SubtitleFiles(self.conn, self.derived_dir, path, self.current_media_id, self.current_work_dir,
+                                     external=map(Path, self.captions.external), expected_key=self.speaker_key)
+            work = self.conn.execute("SELECT work_dir FROM media WHERE id=?", (row.media_id,)).fetchone()
+            return SubtitleFiles(self.conn, self.derived_dir, path, row.media_id, Path(work[0]) if work else None)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            self.statusBar().showMessage(f"Could not list subtitle files · {error}", 10000)
+            return None
+
+    def _export_output(self, files, output, parent):
+        target = files.export(parent, output)
+        if target:
+            self._refresh_files()
+
+    def _file_actions(self, menu, files, output, parent):
+        export = None
+        if files and files.key and output.suggested_name:
+            def export():
+                self._export_output(files, output, parent)
+        output_actions(menu, parent, output, export)
+
+    def _subtitle_menu(self, menu, *, row=None, parent=None):
+        for child in menu.findChildren(QMenu, options=Qt.FindDirectChildrenOnly):
+            child.deleteLater()
+        menu.clear()
+        parent = parent or self
+        files = self._recording_files(row)
+        if files:
+            for output in files.items:
+                submenu = menu.addMenu(output.title.replace("&", "&&"))
+                submenu.menuAction().setToolTip(str(output.path))
+                self._file_actions(submenu, files, output, parent)
+            if files.key and self.opened_playback_path == files.source == self.current_path and self.player is self.video_transport:
+                for i, _ in enumerate(self.video_transport.media.subtitleTracks()):
+                    embedded = menu.addMenu(f"Embedded subtitles · track {i + 1}")
+                    embedded.addAction("Export SRT…", lambda checked=False, idx=i: self._export_stream(files, parent, idx, False))
+                    if files.review or files.suggestions:
+                        embedded.addAction("Export speaker-labelled SRT…",
+                                           lambda checked=False, idx=i: self._export_stream(files, parent, idx, True))
+            for error in files.errors:
+                menu.addAction(error).setEnabled(False)
+        if menu.isEmpty():
+            menu.addAction("No subtitle or transcript files yet").setEnabled(False)
+
+    def _export_stream(self, files, parent, index, speakers):
+        if files.export_embedded(parent, index, speakers):
+            self._refresh_files()
+
+    def _caption_context_menu(self, position, parent=None):
+        menu = QMenu(parent or self)
+        self._subtitle_menu(menu, parent=parent)
+        menu.exec(position)
+        menu.deleteLater()
+
+    def _transcript_menu(self, position):
+        menu = self.transcript_view.createStandardContextMenu(position)
+        menu.addSeparator()
+        files = menu.addMenu("Subtitle and transcript files")
+        files.aboutToShow.connect(lambda: self._subtitle_menu(files))
+        menu.exec(self.transcript_view.viewport().mapToGlobal(position))
+        menu.deleteLater()
+
+    def _load_outputs(self):
+        selected = self.output_path.text()
         self.output_list.clear()
-        work_dir = self.current_work_dir
-        if not work_dir:
-            return
-        files = list(OUTPUT_FILES)
-        for key, (title, tracks) in self.captions.choices.items():
-            if key == "original" or len(tracks) != 1:
-                continue
-            path = tracks[0].path
-            if path and path.parent == work_dir and path.name.startswith("translation."):
-                files.append((f"{title} captions", path.name))
-                if path.with_suffix(".vtt").is_file():
-                    files.append((f"{title} WebVTT", path.with_suffix(".vtt").name))
+        self._output_selected(None)
+        files = self.subtitle_files = self._recording_files()
+        outputs = list(files.items) if files else []
+        if files and files.errors:
+            self.statusBar().showMessage(" · ".join(files.errors), 10000)
+        if self.current_work_dir:
+            outputs.extend(Output(label, self.current_work_dir / name) for label, name in OUTPUT_FILES)
         self.output_list.setUpdatesEnabled(False)
-        for label, filename in files:
-            path = work_dir / filename
-            state = "READY" if path.is_file() else "PENDING"
-            item = QListWidgetItem(f"[{state}] {label}\n{path}")
-            item.setData(OUTPUT_PATH_ROLE, str(path))
-            item.setToolTip(str(path))
-            if not path.is_file():
+        current = 0
+        for i, output in enumerate(outputs):
+            ready = output.path.is_file()
+            state = "" if ready else "Pending   ·   "
+            label = output.title
+            if output.path.name not in label:
+                label += "   ·   " + output.path.name
+            item = QListWidgetItem(state + label)
+            item.setData(OUTPUT_ROLE, output)
+            item.setToolTip(str(output.path))
+            if not ready:
                 item.setForeground(QColor(self.theme["disabled"]))
+            if str(output.path) == selected:
+                current = i
             self.output_list.addItem(item)
         self.output_list.setUpdatesEnabled(True)
-        subtitle = work_dir / "transcript.srt"
-        self.copy_caption_button.setEnabled(subtitle.is_file())
+        if outputs:
+            self.output_list.setCurrentRow(current)
 
-    def _open_output_item(self, item: QListWidgetItem) -> None:
-        path = Path(str(item.data(OUTPUT_PATH_ROLE) or ""))
-        if path.is_file():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+    def _output_selected(self, item):
+        output = item.data(OUTPUT_ROLE) if item else None
+        ready = bool(output and output.path.is_file())
+        self.output_path.setText(str(output.path) if output else "")
+        self.output_path.setToolTip(self.output_path.text())
+        self.copy_output_button.setEnabled(ready)
+        self.reveal_button.setEnabled(ready)
+        self.export_button.setEnabled(bool(ready and output.suggested_name and self.subtitle_files and self.subtitle_files.key))
 
-    def _copy_caption_path(self) -> None:
-        if self.current_work_dir is None:
+    def _export_selected(self):
+        item = self.output_list.currentItem()
+        if item and self.export_button.isEnabled():
+            self._export_output(self.subtitle_files, item.data(OUTPUT_ROLE), self)
+
+    def _output_menu(self, position):
+        item = self.output_list.itemAt(position)
+        if not item:
             return
-        subtitle = self.current_work_dir / "transcript.srt"
-        if subtitle.is_file():
-            QApplication.clipboard().setText(str(subtitle))
-            self.statusBar().showMessage(f"Copied caption path: {subtitle}", 5000)
+        self.output_list.setCurrentItem(item)
+        output = item.data(OUTPUT_ROLE)
+        if not output.path.is_file():
+            self.statusBar().showMessage("File is not available yet.", 5000)
+            return
+        menu = QMenu(self)
+        self._file_actions(menu, self.subtitle_files, output, self)
+        menu.exec(self.output_list.viewport().mapToGlobal(position))
+        menu.deleteLater()
+
+    def _open_output_item(self, item):
+        path = item.data(OUTPUT_ROLE).path
+        if path.is_file():
+            open_local(self, path)
+
+    def _reveal_output(self):
+        item = self.output_list.currentItem()
+        if item:
+            open_local(self, item.data(OUTPUT_ROLE).path, reveal=True)
+
+    def _copy_output_path(self):
+        item = self.output_list.currentItem()
+        if item:
+            path = item.data(OUTPUT_ROLE).path
+            QApplication.clipboard().setText(str(path))
+            self.statusBar().showMessage(f"Copied path · {path}", 5000)
 
     def _open_external_vlc(self) -> None:
         if self.current_path is None:

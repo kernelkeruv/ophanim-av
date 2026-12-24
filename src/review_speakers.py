@@ -337,7 +337,10 @@ class SpeakerDialog(QDialog):
         self.confirm.setObjectName("playSelected")
         self.reopen = button("Undo confirmation", self._reopen)
         self.reopen.setToolTip("Mark the selected passage as unconfirmed and stop using it as an example.")
-        row(layout, QLabel("Who spoke here?"), self.assignment, self.confirm, self.reopen, None, button("Done", self.accept))
+        self.files = button("Speaker files…", self._files)
+        self.files.setToolTip("Open, locate or export the speaker-labelled transcript, subtitles and passage times")
+        row(layout, QLabel("Who spoke here?"), self.assignment, self.confirm, self.reopen, None,
+            self.files, button("Done", self.accept))
         footer = QLabel("Names apply to a group. Voice matches are suggestions. Listen before confirming each passage.")
         footer.setWordWrap(True)
         footer.setObjectName("summary")
@@ -348,6 +351,18 @@ class SpeakerDialog(QDialog):
         self._select_example(self.review.groups[0] if self.review.groups else 0)
         QTimer.singleShot(0, self, self._show_current)
         self._start_job()
+
+    def _files(self):
+        self._stop()
+        number = self.group.currentData()
+        if number and self.name.text().strip() != self.review.names.get(number, ""):
+            QMessageBox.information(self, "Unsaved speaker name", "Press Enter to save the name before opening files.")
+            self.name.setFocus()
+            return
+        if self.parent().speaker_key != self.key:
+            QMessageBox.warning(self, "Recording changed", "Reopen the recording before exporting.")
+            return
+        self.parent()._caption_context_menu(self.files.mapToGlobal(self.files.rect().bottomLeft()), parent=self)
 
     def _choose_set(self):
         self._stop()
