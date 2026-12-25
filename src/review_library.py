@@ -104,6 +104,7 @@ class Recording:
     kind: str = "Unknown"
     file_format: str = ""
     size_bytes: int | None = None
+    mtime_ns: int | None = None
 
 
 def load_recordings(conn, registry_path):
@@ -166,7 +167,7 @@ def load_recordings(conn, registry_path):
         tribunals = {s.upper() for s in TRIBUNAL.findall(terms)}
         search = " ".join((terms, day, status, kind, file_format)).casefold()
         records.append(Recording(raw, name, folder, day, basis, tags, tribunals,
-                                 status, media_id, search, duration, error, kind.title(), file_format, size))
+                                 status, media_id, search, duration, error, kind.title(), file_format, size, stamp))
     records.sort(key=lambda row: row.path.casefold())
     return records, registry_error
 

@@ -48,6 +48,7 @@ from catalog_schema import IMAGE_EXTENSIONS, LIBRARY_EXTENSIONS, MEDIA_EXTENSION
 from file_actions import copy_paths, file_menu
 import index_control
 from review_index import IndexPill, ready
+from review_map import ReviewMap
 from review_bookmarks import (BookmarkDialog, BookmarkTimeline, delete_bookmark,
                               load_bookmarks, save_bookmark, source_key)
 from review_theme import ThemeMenu, voice_colour
@@ -307,6 +308,9 @@ class OphanimAVPlayer(QMainWindow):
         self.conn = init_db(db_path) if not db_path.exists() else sqlite3.connect(db_path, timeout=5)
         init_review(self.conn)
         self.records = []
+        self.review_map = None
+        self.pending_map = False
+        self.refresh_map = False
         self.catalog_reader = None
         self.closing = False
         self.reload_pending = False
@@ -386,6 +390,10 @@ class OphanimAVPlayer(QMainWindow):
 
     def _build_ui(self) -> None:
         menu = self.menuBar().addMenu("File")
+        self.map_action = menu.addAction("Review map…")
+        self.map_action.setShortcut("Ctrl+Shift+M")
+        self.map_action.triggered.connect(lambda: self._show_review_map())
+        menu.addSeparator()
         self.index_action = menu.addAction("Index one recording…")
         self.index_action.triggered.connect(self._choose_index_file)
         self.index_selected = menu.addAction("Index selected recording")
@@ -505,6 +513,10 @@ class OphanimAVPlayer(QMainWindow):
         self.catalog_label = QLabel("Loading recordings…")
         self.catalog_label.setObjectName("summary")
         summary.addWidget(self.catalog_label, 1)
+        self.map_button = QPushButton("Review map…")
+        self.map_button.setToolTip("Explore the library, rate files and see suggestions (Ctrl+Shift+M)")
+        self.map_button.clicked.connect(lambda: self._show_review_map())
+        summary.addWidget(self.map_button)
         clear = QPushButton("Clear filters")
         clear.clicked.connect(self._clear_filters)
         summary.addWidget(clear)
@@ -863,6 +875,8 @@ class OphanimAVPlayer(QMainWindow):
 
     def _theme_changed(self, colours):
         self.theme = colours
+        if self.review_map:
+            self.review_map.apply_theme()
         scrollbar = self.transcript_view.verticalScrollBar()
         position = scrollbar.value()
         self._render_page(self.transcript_page)
@@ -1249,6 +1263,11 @@ class OphanimAVPlayer(QMainWindow):
         if reader.error:
             self.last_catalog_signature = None
             self.intake_status.setText(f"Could not read the library: {reader.error}")
+            if self.refresh_map:
+                self.refresh_map = False
+                self.review_map.refresh.setEnabled(True)
+                self.review_map.load_info.setText("Could not refresh the recording library.")
+                self.review_map.load_info.setToolTip(reader.error)
         else:
             self.catalog_ready = True
             self._reload_bookmarks(refresh=True)
@@ -1270,6 +1289,12 @@ class OphanimAVPlayer(QMainWindow):
             if warning:
                 self.intake_status.setText(f"Could not read older intake entries: {warning}")
             self._set_import_controls(self.import_worker is None)
+            if self.pending_map:
+                self.pending_map = False
+                self._show_review_map()
+            if self.refresh_map and not self.reload_pending:
+                self.refresh_map = False
+                self.review_map.reload()
             if self.current_media_id is not None:
                 updated = self.conn.execute("SELECT status, indexed_at FROM media WHERE id=?",
                                             (self.current_media_id,)).fetchone()
@@ -1418,6 +1443,25 @@ class OphanimAVPlayer(QMainWindow):
         if row:
             self._show_file_menu(row, [row], self.playback_label.mapToGlobal(position))
 
+    def _show_review_map(self, row=None):
+        if not self.catalog_ready:
+            return
+        first = self.review_map is None
+        if first:
+            self.review_map = ReviewMap(self)
+        dialog = self.review_map
+        if row is not None or first:
+            case = self.case_filter.currentData() or ""
+            scope = case[6:].strip().casefold() if case.startswith("label:") else ""
+            if row is not None:
+                dialog.focus_record(row, scope)
+            elif scope and dialog.space.findData(scope) >= 0:
+                dialog.space.setCurrentIndex(dialog.space.findData(scope))
+                dialog._switch_space()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
     def _show_file_menu(self, row, records, position):
         path = Path(row.path)
         can_retry = row.kind in ("Audio", "Video") and self.speech_job is None
@@ -1429,6 +1473,8 @@ class OphanimAVPlayer(QMainWindow):
                          label_actions=lambda submenu: self._label_actions(submenu, records),
                          analyze=lambda: self._drop_options([Path(r.path) for r in records], timeline=True),
                          open_file=lambda: self._open_record(row))
+        if len(records) == 1:
+            menu.addAction("Review in map…", lambda: self._show_review_map(row))
         if len(records) == 1 and row.kind in ("Audio", "Video"):
             files = menu.addMenu("Subtitle and transcript files")
             files.aboutToShow.connect(lambda: self._subtitle_menu(files, row=row))
@@ -1537,6 +1583,8 @@ class OphanimAVPlayer(QMainWindow):
         show_inspection(self, "media", record.path, "\n".join(lines))
 
     def _update_actions(self, *_):
+        self.map_action.setEnabled(self.catalog_ready)
+        self.map_button.setEnabled(self.catalog_ready)
         selection = self.media_list.selectionModel().selection()
         single = len(selection) == 1 and selection[0].height() == 1
         row = self.model.record_at(selection[0].top()) if single else None
@@ -2635,6 +2683,9 @@ class OphanimAVPlayer(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self.closing = True
+        if self.review_map:
+            self.review_map.shutdown()
+            self.review_map.close()
         self.event_search_timer.stop()
         self.controls_timer.stop()
         self.settings.setValue("reviewSplitter", self.fullscreen_state[2] if self.fullscreen_state
@@ -2665,6 +2716,7 @@ class OphanimAVPlayer(QMainWindow):
 def main() -> int:
     parser = argparse.ArgumentParser(description="OphanimAV review player")
     opening = parser.add_mutually_exclusive_group()
+    opening.add_argument("--review-map", action="store_true", help="Explore the library and review local suggestions")
     opening.add_argument("--select-file", type=Path, help="Select this recording in the library")
     opening.add_argument("--retry-transcript", type=Path, help="Re-run local transcription for this recording")
     opening.add_argument("--analyze-file", type=Path, help="Open the local studio analysis choices for this file")
@@ -2685,6 +2737,7 @@ def main() -> int:
             parser.error("--retry-transcript requires a local audio or video file")
     selected = args.select_file or args.retry_transcript
     window = OphanimAVPlayer(derived / "catalog.sqlite3", selected.expanduser().resolve() if selected else None)
+    window.pending_map = args.review_map
     window.show()
     if args.retry_transcript:
         QTimer.singleShot(0, lambda: window._index_file(retry_path, retry=True, interactive=False))

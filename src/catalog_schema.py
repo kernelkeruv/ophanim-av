@@ -98,6 +98,16 @@ def init_review(conn):
             path TEXT NOT NULL, label TEXT NOT NULL COLLATE NOCASE,
             PRIMARY KEY(path, label)
         );
+        CREATE TABLE IF NOT EXISTS review_feedback (
+            scope TEXT NOT NULL, path TEXT NOT NULL, size_bytes INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
+            rating TEXT NOT NULL, impact TEXT NOT NULL, note TEXT NOT NULL, position_ms INTEGER,
+            reviewed_day TEXT NOT NULL, revision TEXT NOT NULL,
+            PRIMARY KEY(scope, path, size_bytes, mtime_ns)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS review_focus (
+            scope TEXT PRIMARY KEY, aliases TEXT NOT NULL, topics TEXT NOT NULL,
+            learning INTEGER NOT NULL, goal INTEGER NOT NULL, revision TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS review_speakers (
             path TEXT NOT NULL, size_bytes INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
             review_json TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,

@@ -4,7 +4,7 @@ OphanimAV is a desktop player for reviewing recordings on your own computer. Fin
 
 <img width="1600" height="900" alt="image" src="https://github.com/user-attachments/assets/7ae0bb96-e5f6-4ec6-8c31-77114bea4508" />
 
-[Quick start](#quick-start) · [Playback](#playback-controls) · [Subtitles](#languages-and-subtitles) · [Speakers](#confirm-speakers) · [Timeline](#clickable-timeline) · [Export](#edit-and-export-video) · [Fedora setup](#fedora-setup) · [Privacy](#privacy-and-storage)
+[Quick start](#quick-start) · [Review map](#review-map) · [Playback](#playback-controls) · [Subtitles](#languages-and-subtitles) · [Speakers](#confirm-speakers) · [Timeline](#clickable-timeline) · [Export](#edit-and-export-video) · [Fedora setup](#fedora-setup) · [Privacy](#privacy-and-storage)
 
 ## Quick start
 
@@ -14,6 +14,7 @@ These instructions cover the [multilingual review branch](https://github.com/ker
 2. Select a row and click **Play selected recording**, or double-click it. For photos, choose **View selected image**.
 3. Open **Transcript → Transcribe / translate…** for speech, or **Analyze timeline…** for movement, people, objects, scene changes and sound. You can run the stages separately.
 4. Click a timestamp to return to the source. Press **Ctrl+B** on a video frame to save a bookmark. Open **Files** to find captions, previews and analysis results.
+5. Open **Review map…** with **Ctrl+Shift+M**. Choose a case, add topics under **My focus…** and try a **Quick round**.
 
 ## Recording library
 
@@ -23,6 +24,32 @@ These instructions cover the [multilingual review branch](https://github.com/ker
 - **Organize recordings.** Use **Organize selection…** to remove a label or enter a known recording date. The HRTO and LTB shortcuts also search paths. A named collection matches its assigned files.
 - **Check dates and sort.** Hover over a row to see the path and date source. Automatic dates come from the filename, an enclosing folder or the file's modification time, in that order. Use **Group by**, **Sort by** or the column headings to change the view.
 - **Work with files.** Right-click a row or press **Shift+F10** for **Copy file**, **Copy path**, **Open containing folder**, **File details…** and analysis options.
+
+## Review map
+
+Open **File → Review map…**, right-click one file and choose **Review in map…**, or run `ophanim-player --review-map`. The map uses your local catalog. You can start exploring filenames and tags while it reads indexed text and detections in the background. Use **Refresh map** after importing files, changing speaker names, correcting words or completing an analysis. If indexing is paused, you can still browse and save reviews. Resume and refresh for content matches.
+
+### Explore a case
+
+1. Choose a tag, case or collection at the top. Each has separate ratings, notes, focus phrases and a daily goal. **Personal library** is its own review space. Clicking a tag in the chart filters the list within the current space. Use the selector at the top to change where you save a review.
+2. Choose **Group by** to explore media type, tags, folders, dates, analysis status, usefulness or impact. Read the three rings from the centre outward. The labels beneath the map give their order. Wedge size represents file count. A file with multiple tags can appear in multiple wedges. Click a wedge or list entry to explore it, then click the centre to go back.
+3. Add names or phrases under **My focus…**. **Show → My focus** finds mentions in filenames, indexed speech, confirmed speaker names, bookmarks and detection labels. The search box also checks paths, tags and your saved notes. A mention alone cannot identify who spoke or appeared.
+4. Select a file to see up to 60 matching passages, including the first occurrence of each detection label. Double-click a passage to check the recording. Press **Ctrl+Shift+M** to return. **Use passage** attaches the selected time to your review. **Player time** uses the position of the same recording in the player. For multiple moments, save bookmarks in the player.
+5. Open **Tools** or right-click a file for analysis, file details and tagging. Available tools depend on the file type, including image fingerprints, object detection, transcription, speaker confirmation and subtitle exports.
+
+### Review in small rounds
+
+**Quick round** takes up to five unreviewed files from the current results. A star marks each saved review, including **Needs context**. **End round** returns to your filters. Set a daily goal under **My focus…**. Each reviewed file counts once per day in that space.
+
+Rate usefulness and potential impact separately. For example, a clear recording might be **Excellent** and also **Cuts both ways**. Use the note to explain what needs checking. **Save** keeps the review, and **Save & next** (**Ctrl+Enter**) advances to an unrated item. Each file has one current review per space. Unsaved drafts stay in memory while you browse and disappear when you quit the player. **Undo** reverses the latest review change in this space within the last 100 changes of the session. **Remove rating** clears the saved review and its note.
+
+### How the guide learns
+
+**For you** shows unreviewed focus matches and suggestions. The guide compares filenames, indexed words, detection labels, bookmarks and confirmed speaker names using weighted word overlap. **Similar files** lists close matches. **Compare reviewed examples** lets you inspect the examples behind a suggestion. Known copies with the same indexed SHA-256 count once. In **Personal library**, files must have the same set of tags to contribute to each other's recommendations.
+
+The guide considers up to five nearby examples sharing at least two terms. A suggested rating or impact needs at least two agreeing examples and a majority. Each field is considered separately. **Potential concerns** includes both your saved judgments and unreviewed suggestions marked **Could hurt me** or **Cuts both ways**. The rating columns and chart show only saved decisions. Suggestions never fill in a rating, add tags or start analysis. Disable suggestions under **My focus…** to keep only manual reviews and focus matches.
+
+All matching runs locally without an external agent. Review feedback changes recommendations without retraining the speech or vision models. A suggestion can miss the meaning of a phrase, including a denial, or conflate similar events. Check the source and surrounding context. The guide cannot determine legal significance or predict an outcome.
 
 ## Playback controls
 
@@ -245,7 +272,7 @@ A plain `ophanim-index` run also reconciles missing videos. Bulk analysis additi
 
 ## Privacy and storage
 
-OphanimAV processes media locally. The SQLite catalog associates bookmarks, speaker decisions, correction history and voice features with the recording's path, size and modification time. Moving or changing the source can separate it from its review. Protect the library along with the original files.
+OphanimAV processes media locally. The SQLite catalog stores focus phrases and associates ratings, notes, bookmarks, speaker decisions, correction history and voice features with the recording's path, size and modification time. Moving or changing the source can separate it from its review. Anyone with access to that catalog can read the review spaces. Protect the library along with the original files.
 
 Model downloads, sign-in, remote account checks and model searches use the network. Local speaker review requires no account. Optional background pyannote diarization uses Hugging Face authentication. `ophanim-models status` checks local credentials. `ophanim-models whoami` and `ophanim-models search whisper` contact the Hub.
 
