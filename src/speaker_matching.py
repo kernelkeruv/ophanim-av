@@ -84,14 +84,15 @@ def named_groups(review):
     return groups
 
 
-def references(conn, key, voice_set):
-    """Fetch only confirmed examples in the explicitly chosen local set."""
-    if not voice_set:
+def references(conn, key, voice_set, *, include_remembered=False):
+    """Only explicitly remembered groups can contribute examples outside a chosen set."""
+    if not voice_set and not include_remembered:
         return {}
     rows = conn.execute("""
         SELECT path,size_bytes,mtime_ns,review_json,revision FROM review_speakers
-        WHERE json_extract(review_json,'$.voice_set')=? AND path<>?
-    """, (voice_set, key[0]))
+        WHERE path<>? AND ((?<>'' AND json_extract(review_json,'$.voice_set')=?)
+                           OR (? AND json_array_length(review_json,'$.remembered')>0))
+    """, (key[0], voice_set, voice_set, include_remembered))
     result = defaultdict(list)
     for path, size, mtime, payload, revision in rows:
         try:
@@ -104,6 +105,10 @@ def references(conn, key, voice_set):
         if not review.learning:
             continue
         unique = {ids[0] for ids in named_groups(review).values() if len(ids) == 1}
+        if not voice_set or review.voice_set != voice_set:
+            unique.intersection_update(review.remembered)
+        if not unique:
+            continue
         vectors = load_vectors(conn, (path, size, mtime))
         for index, span in clean_spans(review.turns).items():
             t = review.turns[index]
@@ -129,7 +134,7 @@ class Match:
     similarity: float
 
 
-def suggest(review, spans, vectors, shared):
+def suggest(review, spans, vectors, shared, *, include_remembered=False):
     """Rebuild voice prototypes from current decisions. Never train on predictions."""
     if not review.learning:
         return {}, 0
@@ -144,7 +149,7 @@ def suggest(review, spans, vectors, shared):
         elif t.speaker:
             examples[t.speaker].append(v)
 
-    if review.voice_set:
+    if review.voice_set or include_remembered:
         local = named_groups(review)
         external = {}
         for name, blobs in shared.items():

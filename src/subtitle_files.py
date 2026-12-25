@@ -134,6 +134,13 @@ class SubtitleFiles:
                 self.key = None
                 raise ValueError("Recording changed. Reopen it before exporting speaker labels.")
             self.review = load_review(conn, self.key)
+            self.corrected = []
+            if self.review and self.review.corrections:
+                edited = self.review.transcript_rows(rows)
+                if any(r.get("edited") for r in edited):
+                    self.corrected = edited
+            if self.review and not self.review.turns and not self.corrected:
+                self.review = None
             self.suggestions = {(round(r["start"] * 1000), round(r["end"] * 1000)): f'{r["speaker"]} · suggested'
                                 for r in rows if r["speaker"]}
             identity = hashlib.sha256(json.dumps(self.key).encode()).hexdigest()[:24]
@@ -143,7 +150,7 @@ class SubtitleFiles:
             for code, title, path in tracks:
                 if code == "loaded":
                     self._existing(title + " captions", path)
-            self.items.sort(key=lambda f: not f.title.startswith(("Speaker-labelled ", "Speaker passages")))
+            self.items.sort(key=lambda f: not f.title.startswith(("Speaker-labelled ", "Speaker passages", "Corrected ")))
             for name, size, modified in conn.execute("""
                     SELECT output_path, output_size, output_mtime_ns FROM review_exports
                     WHERE path=? AND size_bytes=? AND mtime_ns=? ORDER BY rowid DESC
@@ -210,6 +217,7 @@ class SubtitleFiles:
     def _generate(self, tracks, rows):
         original = None
         seen = set()
+        speaker_labels = bool((self.review and self.review.turns) or self.suggestions)
         for code, title, path in tracks:
             if path in seen:
                 continue
@@ -227,10 +235,12 @@ class SubtitleFiles:
                 original = track
                 if track.path is None:
                     self._snapshot([("Catalog captions · SRT", "transcript.srt", subtitle_bytes(track.cues, "srt"))])
+                if self.corrected:
+                    track = CaptionTrack(rows=self.corrected)
             if code in TRANSLATION_CODES and original:
                 both = list(combined_cues(original, track))
                 self._snapshot([(f"Original + {title} · SRT", f"both.{code}.srt", subtitle_bytes(both, "srt"))])
-            if not self.review and not self.suggestions:
+            if not speaker_labels and not (code == "original" and self.corrected):
                 continue
             if code == "loaded" and (path.is_relative_to(self.root) or path.stem.endswith(".speakers")):
                 continue
@@ -242,20 +252,21 @@ class SubtitleFiles:
                 base = "sidecar"
             prefix = "" if code == "original" else title + " · "
             cues = track.cues
-            labels = self.labels(cues)
+            labels = self.labels(cues) if speaker_labels else {}
             if not labels and not self.review:
                 continue
             files = []
             for ext, kind in (("txt", "transcript"), ("srt", "SRT"), ("vtt", "WebVTT")):
                 # The TXT mirrors the Transcript tab, even when its source SRT has been edited.
-                if ext == "txt" and code == "original" and rows:
+                if ext == "txt" and code == "original" and rows and not self.corrected:
                     text_cues = CaptionTrack(rows=rows).cues
                     data = subtitle_bytes(text_cues, ext, self.labels(text_cues), self.source.name)
                 else:
                     data = subtitle_bytes(cues, ext, labels, self.source.name if ext == "txt" else "")
-                files.append((prefix + "Speaker-labelled " + kind, f"{base}.speakers.{ext}", data))
+                title = "Speaker-labelled " if speaker_labels else "Corrected "
+                files.append((prefix + title + kind, f"{base}.speakers.{ext}", data))
             self._snapshot(files)
-        if self.review:
+        if self.review and self.review.turns:
             self._snapshot([("Speaker passages · JSON", "speaker-turns.json", speaker_turns(self.source, self.review))])
 
     def export(self, parent, item, *, data=None):

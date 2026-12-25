@@ -54,8 +54,8 @@ from review_captions import CaptionControls
 from subtitle_files import Output, SubtitleFiles, file_actions as output_actions, open_local
 from review_languages import LanguageDialog, LanguageOptions, index_launcher
 from speech_languages import language_metadata
-from review_speakers import confirm_speakers
-from speaker_review import load_review
+from review_speakers import confirm_speakers, edit_words
+from speaker_review import ReviewHistory, SpeakerReview, load_review
 from video_editor import VideoCanvas, VideoEditor
 from review_library import (GROUPS, HEADERS, STATUS_NAMES, CatalogReader, LibraryModel, add_label,
                             in_folder, saved_labels, sort_recordings)
@@ -314,6 +314,7 @@ class OphanimAVPlayer(QMainWindow):
         self.word_records: list[sqlite3.Row | dict] = []
         self.active_word_index = None
         self.transcript_segments = []
+        self.transcript_revision = 0
         self.transcript_page = 0
         self.json_words = {}
         self.has_sql_words = False
@@ -728,6 +729,10 @@ class OphanimAVPlayer(QMainWindow):
         self.transcript_view.anchorClicked.connect(self._seek_from_anchor)
         self.transcript_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.transcript_view.customContextMenuRequested.connect(self._transcript_menu)
+        for shortcut, redo in (("Ctrl+Z", False), ("Ctrl+Shift+Z", True), ("Ctrl+Y", True)):
+            action = QShortcut(QKeySequence(shortcut), self.transcript_view)
+            action.setContext(Qt.WidgetWithChildrenShortcut)
+            action.activated.connect(lambda forward=redo: self._edit_transcript(redo=forward))
         right_layout.addWidget(self.transcript_view)
         self.empty_transcript = QWidget()
         empty_layout = QVBoxLayout(self.empty_transcript)
@@ -953,16 +958,25 @@ class OphanimAVPlayer(QMainWindow):
     def _reset_captions(self, preferred=None):
         embedded = self.player is self.video_transport and bool(self.video_transport.media.subtitleTracks())
         rows = []
+        corrected = []
         if self.current_media_id is not None:
+            review = load_review(self.conn, self.speaker_key) if self.speaker_key else None
             try:
                 use_catalog = not (self.current_work_dir / "transcript.srt").stat().st_size
             except OSError:
                 use_catalog = True
-            if use_catalog:
+            if use_catalog or (review and review.corrections):
                 rows = self.conn.execute("""
                     SELECT start, end, text FROM transcript WHERE media_id=? ORDER BY start, id
                 """, (self.current_media_id,)).fetchall()
-        self.captions.reset(self.current_path, self.current_work_dir, preferred, embedded=embedded, catalog=rows)
+                if review and review.corrections:
+                    edited = review.transcript_rows(rows)
+                    if any(r.get("edited") for r in edited):
+                        corrected = edited
+                if not use_catalog:
+                    rows = []
+        self.captions.reset(self.current_path, self.current_work_dir, preferred, embedded=embedded,
+                            catalog=rows, corrected=corrected)
 
     def _start_media(self, path, audio_only):
         self.audio_player.stop()
@@ -1008,18 +1022,57 @@ class OphanimAVPlayer(QMainWindow):
             if source_key(self.current_path) != self.speaker_key:
                 raise ValueError("The recording changed. Reopen it before reviewing speakers.")
             confirm_speakers(self, self.current_path, self.conn, self.current_media_id)
-            self._speaker_labels()
-            self._render_page(self.transcript_page)
-            self._refresh_files()
+            self._reload_review()
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as error:
             QMessageBox.warning(self, "Could not review speakers", str(error))
 
-    def _speaker_labels(self):
-        self.speaker_labels = {}
-        if self.speaker_key and self.transcript_segments:
-            review = load_review(self.conn, self.speaker_key)
-            if review:
-                self.speaker_labels = review.transcript_speakers(self.transcript_segments)
+    def _reload_review(self):
+        position = self.transcript_view.verticalScrollBar().value()
+        page = self.transcript_page
+        if self.current_media_id is not None:
+            self.json_words = {}
+            self._load_transcript(self.current_media_id, self.current_work_dir)
+            self._render_page(min(page, (len(self.transcript_segments) - 1) // SEGMENTS_PER_PAGE))
+            self.transcript_view.verticalScrollBar().setValue(position)
+        self._reset_captions()
+        if (self.captions.current == "original" and self.captions.button.isChecked()
+                and "corrected" in self.captions.choices):
+            self.captions.select("corrected")
+        self._refresh_files()
+
+    def _edit_transcript(self, index=None, *, redo=None):
+        if not self.speaker_key:
+            return
+        try:
+            key = self.speaker_key
+            review = load_review(self.conn, key) or SpeakerReview("", [])
+            if source_key(self.current_path) != key:
+                raise ValueError("Recording changed. Reopen it before editing.")
+            if review.revision != self.transcript_revision:
+                self._reload_review()
+                raise ValueError("Another window changed this review. The transcript has been refreshed.")
+            history = ReviewHistory(self.conn, key, review)
+            if redo is not None:
+                if history.action(redo):
+                    history.move(redo)
+                else:
+                    return
+            else:
+                if not 0 <= index < len(self.transcript_segments):
+                    return
+                if self.player.is_playing():
+                    self.player.pause()
+                cue = self.transcript_segments[index]
+                if not edit_words(self, review, [cue]):
+                    return
+                if self.speaker_key != key or source_key(self.current_path) != key:
+                    raise ValueError("Recording changed. Reopen it before editing.")
+                ms = round(cue["start"] * 1000)
+                turn = next((i for i, t in enumerate(review.turns) if t.end > ms), 0)
+                history.commit("transcript edit", turn)
+            self._reload_review()
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
+            QMessageBox.warning(self, "Could not edit transcript", str(error))
 
     def _reload_bookmarks(self, refresh=False):
         marks = load_bookmarks(self.conn, self.bookmark_key) if self.bookmark_key else []
@@ -1990,6 +2043,7 @@ class OphanimAVPlayer(QMainWindow):
 
     def _reset_details(self):
         self.loaded_tabs.clear()
+        self.transcript_revision = 0
         self.transcript_segments = []
         self.speaker_labels = {}
         self.json_words = {}
@@ -2098,7 +2152,10 @@ class OphanimAVPlayer(QMainWindow):
             self._show_missing_transcript(detail)
             return
         try:
-            self._speaker_labels()
+            review = (load_review(self.conn, self.speaker_key) if self.speaker_key else None) or SpeakerReview("", [])
+            self.transcript_revision = review.revision
+            self.transcript_segments = review.transcript_rows(self.transcript_segments)
+            self.speaker_labels = review.transcript_speakers(self.transcript_segments)
         except (ValueError, TypeError, KeyError, sqlite3.Error) as error:
             self.statusBar().showMessage(f"Could not load speaker review · {error}", 8000)
         self._render_page(0)
@@ -2135,10 +2192,13 @@ class OphanimAVPlayer(QMainWindow):
         </style>
         """).substitute(self.theme)
         blocks = [style]
-        for segment in segments:
+        for i, segment in enumerate(segments, start):
             start = float(segment["start"])
-            segment_words = words_by_segment.get(start, [])
+            corrected = "edited" in segment.keys() and segment["edited"]
+            segment_words = [] if corrected else words_by_segment.get(start, [])
             meta_parts = []
+            if corrected:
+                meta_parts.append("Edited")
             speaker = self.speaker_labels.get((round(start * 1000), round(segment["end"] * 1000)))
             if speaker:
                 meta_parts.append(" / ".join(
@@ -2154,8 +2214,8 @@ class OphanimAVPlayer(QMainWindow):
             blocks.append(
                 f'<a class="time" href="seek:{start:.3f}">[{format_time(start, True)}]</a> '
             )
-            if meta:
-                blocks.append(f'<span class="meta">{meta}</span><br>')
+            blocks.append(f'<span class="meta">{meta}</span> ')
+            blocks.append(f'<a class="time" href="edit:{i}">Edit words</a><br>')
             if segment_words:
                 for word in segment_words:
                     token = str(word["word"]).strip()
@@ -2201,6 +2261,9 @@ class OphanimAVPlayer(QMainWindow):
 
     def _seek_from_anchor(self, url: QUrl) -> None:
         text = url.toString()
+        if text.startswith("edit:") and text[5:].isdigit():
+            self._edit_transcript(int(text[5:]))
+            return
         if not text.startswith("seek:"):
             return
         try:
@@ -2397,7 +2460,7 @@ class OphanimAVPlayer(QMainWindow):
                 for i, _ in enumerate(self.video_transport.media.subtitleTracks()):
                     embedded = menu.addMenu(f"Embedded subtitles · track {i + 1}")
                     embedded.addAction("Export SRT…", lambda checked=False, idx=i: self._export_stream(files, parent, idx, False))
-                    if files.review or files.suggestions:
+                    if (files.review and files.review.turns) or files.suggestions:
                         embedded.addAction("Export speaker-labelled SRT…",
                                            lambda checked=False, idx=i: self._export_stream(files, parent, idx, True))
             for error in files.errors:
@@ -2418,6 +2481,14 @@ class OphanimAVPlayer(QMainWindow):
     def _transcript_menu(self, position):
         menu = self.transcript_view.createStandardContextMenu(position)
         menu.addSeparator()
+        if self.speaker_key and self.transcript_segments:
+            line = self.transcript_view.cursorForPosition(position).blockNumber()
+            index = self.transcript_page * SEGMENTS_PER_PAGE + line
+            if index < len(self.transcript_segments):
+                menu.addAction("Edit words…", lambda: self._edit_transcript(index))
+            menu.addAction("Undo review edit    Ctrl+Z", lambda: self._edit_transcript(redo=False))
+            menu.addAction("Redo review edit    Ctrl+Y", lambda: self._edit_transcript(redo=True))
+            menu.addSeparator()
         files = menu.addMenu("Subtitle and transcript files")
         files.aboutToShow.connect(lambda: self._subtitle_menu(files))
         menu.exec(self.transcript_view.viewport().mapToGlobal(position))
@@ -2512,6 +2583,11 @@ class OphanimAVPlayer(QMainWindow):
             subtitle = tracks[-1].path if tracks else None
             if self.captions.current == "original" and self.current_work_dir:
                 subtitle = self.current_work_dir / "transcript.srt"
+            elif self.captions.current == "corrected":
+                files = self._recording_files()
+                if files:
+                    subtitle = next((f.path for f in files.items
+                                     if f.title in ("Speaker-labelled SRT", "Corrected SRT")), None)
             if subtitle and subtitle.is_file():
                 command.append(f"--sub-file={subtitle}")
         command.append(str(playback_path))

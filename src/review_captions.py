@@ -126,7 +126,7 @@ class CaptionControls(QWidget):
             self._refresh_menu()
         self.changed.emit()
 
-    def reset(self, source, work, preferred=None, *, embedded=False, catalog=()):
+    def reset(self, source, work, preferred=None, *, embedded=False, catalog=(), corrected=()):
         same = source == self.source
         if not same:
             self.external.clear()
@@ -136,6 +136,8 @@ class CaptionControls(QWidget):
         self.choices = {}
         base = None
         if source:
+            if corrected:
+                self.choices["corrected"] = ("Corrected transcript", [CaptionTrack(rows=corrected)])
             try:
                 for code, name, path in available_tracks(source, work, catalog):
                     try:

@@ -65,6 +65,8 @@ Open **Transcript → Transcribe / translate…** or right-click a library filen
 
 Click a transcript timestamp to seek. Enable **Word links** to jump to individual words when timings are available. For long recordings, disabling word links reduces the amount of text the player renders. **Retry transcript…** runs recognition again and preserves the previous transcript under `transcript-history/`.
 
+Choose **Edit words** beside a timestamp to correct a line, even before grouping speakers. Corrections appear in the transcript, the **Corrected transcript** caption track and new SRT, WebVTT and text exports. Edited lines keep their timestamp and omit the old word links. Original files and existing translations stay intact. After a new transcription, a correction applies only if the original wording and times still match.
+
 ## Confirm speakers
 
 Choose **Transcript → Confirm speakers…**. The first pass groups voices locally and plays an example. Treat the group count as an estimate. One person may appear in multiple groups, especially with noise or overlapping speech.
@@ -72,20 +74,25 @@ Choose **Transcript → Confirm speakers…**. The first pass groups voices loca
 1. **Name a voice.** Listen, enter a name and press **Enter** to move to the next group. Use **Another example** if needed. Each speaker has a colour in the menus, passage table and transcript labels.
 2. **Merge duplicates.** Choose the source group, set **Same voice as** to the destination and select **Merge…**. Merging Speaker 4 into Speaker 1 in a four-speaker review leaves Speakers 1, 2 and 3. Remaining voices keep their colours. Hover over the summary to see the initial estimate.
 3. **Check a passage.** The **#** column numbers passages in time order. Filters preserve those numbers. Press **Ctrl+G** to jump to a line. **Uncertain only** includes weak matches, brief or overlapping speech, single examples and unmatched transcript cues.
-4. **Confirm the speaker.** Listen and choose a voice, **New speaker…** or **Unclear / no speech**. Click **Confirm & next** or press **Ctrl+Enter**. Naming or merging a group leaves its unconfirmed passages open for review.
-5. **Correct a decision.** Reassign the passage and confirm again, or choose **Undo confirmation** to remove it as a reference example. If a voice changes mid-passage, pause at the change and choose **Split here**. The new line changes later passage numbers.
+4. **Change a single passage.** Right-click its row and choose a speaker, **New speaker…** or **Unclear / no speech**. You can also choose a voice below the table and use **Apply here** to stay on the row or **Confirm & next** (**Ctrl+Enter**) to advance. **Reopen** removes the confirmation and excludes that example from matching.
+5. **Change just a few seconds.** Use **Set start** and **Set end** at the boundaries, then assign a voice. The parts before and after your selection keep their assignments. Each part must last at least 0.15 seconds.
+6. **Separate two speakers on one line.** Pause where the voice changes and select **Split & assign…**. Fine-tune the time, listen to each half and choose the speakers independently. If a subtitle crosses the cut, click between their words and check **Split these words at the text cursor** to create two timed lines. Choose **Save split**. Use **Edit words…** (**F2**) to fix either line.
+
+With the passage table focused, use **↑** and **↓** to move, **Space** to pause or play, **R** to replay and **[** and **]** to mark a section. Slow down or loop a difficult phrase, or choose **Hear context** for the surrounding audio. **Compare** plays a different confirmed example of the selected voice from this recording, then replays the current passage. When you return to a partly reviewed recording, the first unconfirmed passage opens.
+
+**Undo** (**Ctrl+Z**) and **Redo** (**Ctrl+Shift+Z** or **Ctrl+Y**) work across sessions. Each recording keeps its last 100 review edits, including name changes, merges and word corrections. A split and its assignments and word boundary count as one edit. You can also undo and redo while the main transcript has focus.
 
 Choose **Speaker files… → Speaker-labelled transcript → Open file** to read the full timestamped text with your saved names. You can also open the **Files** tab and double-click **Speaker-labelled transcript**. Save any name you are typing with **Enter** first.
 
 ### Learning from confirmations
 
-**Learn from confirmations** is on by default. The player prepares voice features in the background and caches them locally. It uses up to eight seconds of isolated speech per passage and skips stretches shorter than 1.2 seconds. Only confirmed speaker assignments supply reference examples. Corrections and merges update the comparisons. Whisper's model and the transcript words stay unchanged.
+**Learn from confirmations** is on by default. The player saves voice features locally as it processes the recording. It uses up to eight seconds of isolated speech per passage and skips stretches shorter than 1.2 seconds. Only confirmed assignments supply reference examples. Corrections, merges and undo update the comparisons. The underlying models stay unchanged.
 
 Choose **Voice matches** to review suggestions or **Different speaker suggested** to focus on disagreements. A match can preselect a speaker when you open a passage. Listen before confirming. Ambiguous matches stay blank and the player never confirms a speaker automatically.
 
-**This recording only** is the default. To compare recurring speakers, choose **Voice set…** and enter a set name. Select the same set in each recording you want to link. Use a unique, consistent name per person because matching names across recordings share confirmed examples. Keep unrelated matters in separate sets.
+To recognize your own voice across the library, give your group a unique name, check **Remember voice** and confirm several clear examples. This makes the name available as a suggestion in other recordings with learning enabled, across all voice sets. The source recording must remain available and unchanged. Uncheck **Remember voice** on that group to stop using it across sets.
 
-Choose **This recording only** to leave a set. Turning off learning also clears this recording's cached voice features while keeping names and confirmed decisions.
+For a group of related recordings, leave **Remember voice** unchecked and select the same **Voice set…** in each one. Use a unique, consistent name for each person. Choose **No voice set** to leave. Turning off learning clears this recording's cached voice features, remembered groups and set membership while keeping names and confirmed decisions.
 
 ## Clickable timeline
 
@@ -128,7 +135,7 @@ OphanimAV names each transcript after its recording. For example, `Interview 01.
 | Audio events | `sound-index.json` |
 | Full indexing pass | `manifest.json`, `review-intervals.json`, `performance-metrics.json` |
 
-Speaker files reflect saved renames, merges and corrections. **Confirmed** and **suggested** distinguish reviewed assignments from estimates. **Unassigned** marks speech with no match. When a subtitle spans multiple voices, their labels share one cue. Use the passage JSON for exact split times. Confirming a speaker leaves the transcribed words unchanged.
+Speaker files reflect saved renames, merges and corrections. **Confirmed** and **suggested** distinguish reviewed assignments from estimates. **Unassigned** marks speech with no match. Multiple voices share one subtitle until you split the words. Use the passage JSON for exact split times. Confirming a speaker leaves the transcribed words unchanged.
 
 The file list includes matching SRT and WebVTT files beside the recording, manually loaded files, current translations and bilingual SRTs. For an embedded text stream, play the original video, right-click **CC** and choose the track to extract as SRT. Image-based subtitles require OCR.
 
@@ -211,7 +218,7 @@ A plain `ophanim-index` run also reconciles missing videos. Bulk analysis additi
 
 ## Privacy and storage
 
-OphanimAV processes media locally. The SQLite catalog associates bookmarks, speaker decisions and voice features with the recording's path, size and modification time. Moving or changing the source can separate it from its review. Protect the library along with the original files.
+OphanimAV processes media locally. The SQLite catalog associates bookmarks, speaker decisions, correction history and voice features with the recording's path, size and modification time. Moving or changing the source can separate it from its review. Protect the library along with the original files.
 
 Model downloads, sign-in, remote account checks and model searches use the network. Local speaker review requires no account. Optional background pyannote diarization uses Hugging Face authentication. `ophanim-models status` checks local credentials. `ophanim-models whoami` and `ophanim-models search whisper` contact the Hub.
 
