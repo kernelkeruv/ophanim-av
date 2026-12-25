@@ -2,7 +2,27 @@
 set -Eeuo pipefail
 
 APP_DIR="${OPHANIM_AV_APP_DIR:-$HOME/dev/OphanimAV}"
-STATE_DIR="$HOME/.local/state/ophanim-av"
+STATE_DIR="${OPHANIM_AV_STATE_DIR:-$HOME/.local/state/ophanim-av}"
+
+# Resource controls must work while a running job holds index.lock, even without a mounted library.
+case "${1:-}" in
+    --help|-h)
+        printf 'Work controls\n  ophanim-index --status | --pause | --resume | --timeout 15m\n'
+        printf '  ophanim-index --limit 0|12|25|50 | --manual | --automatic\n\n'
+        exec "$APP_DIR/.venv/bin/python" "$APP_DIR/ophanim_av.py" --help
+        ;;
+    --status|--pause|--standby|--resume|--timeout|--manual|--automatic|--limit)
+        action="${1#--}"
+        [[ "$action" != standby ]] || action=pause
+        shift
+        config="${OPHANIM_AV_CONFIG:-$HOME/.config/ophanim-av/config.env}"
+        if [[ -r "$config" ]]; then
+            source "$config"
+            export OPHANIM_AV_ENABLE_ANALYSIS
+        fi
+        exec "$APP_DIR/.venv/bin/python" "$APP_DIR/index_control.py" "$action" "$@"
+        ;;
+esac
 
 # Maintenance needs SQLite and the configured paths. Only analysis initializes model caches.
 set -a
@@ -31,7 +51,9 @@ exec 9>"$LOCK_FILE"
 
 if ! flock -n 9; then
     printf 'OphanimAV indexing is already running.\n'
-    printf 'Use these commands instead:\n'
+    printf 'Check the active job or pause it:\n'
+    printf '  ophanim-index --status\n'
+    printf '  ophanim-pause\n'
     printf '  ophanim-status\n'
     printf '  ophanim-log\n'
     for argument in "$@"; do

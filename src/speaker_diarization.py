@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from index_control import start_worker, worker_threads
+
 MODELS = Path.home() / ".local/share/ophanim-av/models/speakers"
 SEGMENTATION = "sherpa-onnx-pyannote-segmentation-3-0"
 EMBEDDING = "wespeaker_en_voxceleb_resnet34_LM.onnx"
@@ -71,8 +73,8 @@ def analyze(path, progress):
     config = sherpa.OfflineSpeakerDiarizationConfig(
         segmentation=sherpa.OfflineSpeakerSegmentationModelConfig(
             pyannote=sherpa.OfflineSpeakerSegmentationPyannoteModelConfig(
-                model=str(MODELS / (SEGMENTATION + ".onnx"))), num_threads=3),
-        embedding=sherpa.SpeakerEmbeddingExtractorConfig(model=str(MODELS / EMBEDDING), num_threads=3),
+                model=str(MODELS / (SEGMENTATION + ".onnx"))), num_threads=worker_threads(3)),
+        embedding=sherpa.SpeakerEmbeddingExtractorConfig(model=str(MODELS / EMBEDDING), num_threads=worker_threads(3)),
         clustering=sherpa.FastClusteringConfig(threshold=THRESHOLD, compute_confidence=True),
         min_duration_off=0.25, min_duration_on=0.2)
     if not config.validate():
@@ -106,7 +108,7 @@ def voice_vectors(path, spans, output, progress):
 
     verify_models()
     extractor = sherpa.SpeakerEmbeddingExtractor(sherpa.SpeakerEmbeddingExtractorConfig(
-        model=str(MODELS / EMBEDDING), num_threads=2))
+        model=str(MODELS / EMBEDDING), num_threads=worker_threads(2)))
     if extractor.dim != VECTOR_SIZE:
         raise ValueError("Unexpected voice model dimensions.")
     command = ["ffmpeg", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file,pipe",
@@ -153,6 +155,8 @@ def main():
     if args.install_models:
         install_models()
         return
+
+    start_worker()
 
     def progress(done, total):
         print(f"progress {done} {total}", file=sys.stderr, flush=True)

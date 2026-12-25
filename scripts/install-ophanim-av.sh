@@ -80,7 +80,7 @@ fi
     opencv-python-headless numpy \
     'scenedetect[opencv]' \
     transformers sentencepiece accelerate \
-    python-vlc PySide6 \
+    python-vlc PySide6 psutil \
     pyannote.audio sherpa-onnx==2.0.4 onnxruntime \
     rich tqdm pyyaml
 
@@ -88,7 +88,7 @@ fi
 "$VENV_DIR/bin/yolo" settings analytics=False >/dev/null 2>&1 || true
 
 printf '[5/9] Writing the indexer and VLC review player...\n'
-for module in apple_media_review apple_profile_review catalog_prune catalog_schema file_actions image_fingerprint ophanim_av player review_bookmarks review_captions review_languages review_library review_speakers review_theme review_timeline review_video sound_events speaker_diarization speaker_matching speaker_review speech_languages studio_inspectors subtitle_files video_editor video_edits yolo_auto; do
+for module in apple_media_review apple_profile_review catalog_prune catalog_schema file_actions image_fingerprint index_control ophanim_av player review_bookmarks review_captions review_index review_languages review_library review_speakers review_theme review_timeline review_video sound_events speaker_diarization speaker_matching speaker_review speech_languages studio_inspectors subtitle_files video_editor video_edits yolo_auto; do
     install -m 600 "$ROOT/src/$module.py" "$APP_DIR/$module.py"
 done
 if ! "$VENV_DIR/bin/python" "$APP_DIR/sound_events.py" --install-model; then
@@ -152,6 +152,9 @@ printf '[6/9] Installing user commands...\n'
 install -m 700 "$ROOT/scripts/launchers/ophanim-index" "$APP_DIR/ophanim-index"
 printf '#!/usr/bin/env bash\nexport OPHANIM_AV_APP_DIR=%q\nexec "$OPHANIM_AV_APP_DIR/ophanim-index" "$@"\n' \
     "$APP_DIR" > "$BIN_DIR/ophanim-index"
+for action in pause standby timeout resume; do
+    install -m 700 "$ROOT/scripts/launchers/ophanim-control" "$BIN_DIR/ophanim-$action"
+done
 
 cat > "$BIN_DIR/ophanim-player" <<EOF_PLAYER
 #!/usr/bin/env bash
@@ -160,7 +163,7 @@ case "\${1:-}" in
     --inspect-*|--help|-h) exec "$VENV_DIR/bin/python" "$APP_DIR/player.py" "\$@" ;;
 esac
 source "$CONFIG_DIR/config.env"
-export OPHANIM_AV_DERIVED
+export OPHANIM_AV_DERIVED OPHANIM_AV_ENABLE_ANALYSIS
 [[ -d "\$OPHANIM_AV_DERIVED" ]] || { echo 'Library directory unavailable' >&2; exit 2; }
 export QT_QPA_PLATFORM="\${QT_QPA_PLATFORM:-xcb}"
 exec "$VENV_DIR/bin/python" "$APP_DIR/player.py" "\$@"
@@ -201,6 +204,7 @@ ConditionPathIsDirectory=$SOURCE_DIR
 [Service]
 Type=oneshot
 EnvironmentFile=$CONFIG_DIR/config.env
+Environment=OPHANIM_AV_SCHEDULED=1
 ExecStart=$BIN_DIR/ophanim-index
 WorkingDirectory=$APP_DIR
 UMask=0077
@@ -282,6 +286,10 @@ Installed commands:
   ophanim-status       Show service, timer and catalog status
   ophanim-log          Follow indexing output
   ophanim-index        Run or resume indexing manually
+  ophanim-pause        Pause active indexing and analysis until resumed
+  ophanim-timeout 15m  Pause for 15 minutes
+  ophanim-resume       Resume paused work
+  ophanim-index --status  Show the current limit and job count
   ophanim-player       Open the indexed VLC review player
 
 Source:

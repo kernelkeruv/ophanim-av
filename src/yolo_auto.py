@@ -151,5 +151,7 @@ def main()->int:
     if a.cmd=="status":
         if not SELECTION.is_file(): print("No cached YOLO selection."); return 1
         show(json.loads(SELECTION.read_text())); return 0
+    from index_control import start_worker
+    start_worker()
     show(select(force=a.force,policy=a.policy)); return 0
 if __name__=="__main__": raise SystemExit(main())

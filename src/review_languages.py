@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from review_index import IndexPill
 from speech_languages import TRANSLATION_CODES, WHISPER_CODES, mt_code, mt_ready
 
 
@@ -94,6 +95,7 @@ class LanguageDialog(QDialog):
         self.existing = existing
         layout = QVBoxLayout(self)
         layout.setSpacing(11)
+        layout.addWidget(IndexPill(self))
         title = QLabel()
         title.setTextFormat(Qt.PlainText)
         title.setWordWrap(True)

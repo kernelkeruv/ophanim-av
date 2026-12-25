@@ -23,6 +23,9 @@ cp "$ROOT/requirements.in" "$ROOT/requirements.lock.txt" "$ROOT/README.md" "$STA
 
 install -m 0755 "$ROOT/scripts/launchers/ophanim-player" "$STAGE/usr/bin/ophanim-player"
 install -m 0755 "$ROOT/scripts/launchers/ophanim-index" "$STAGE/usr/bin/ophanim-index"
+for action in pause standby timeout resume; do
+    install -m 0755 "$ROOT/scripts/launchers/ophanim-control" "$STAGE/usr/bin/ophanim-$action"
+done
 install -m 0644 "$ROOT/desktop/ophanim-av-player.desktop" "$STAGE/usr/share/applications/ophanim-av-player.desktop"
 
 fpm -s dir -t deb -n ophanim-av -v "$VERSION" --iteration 1 --prefix / -C "$STAGE" \

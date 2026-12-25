@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import tempfile
 import sys
+import time
 from bisect import bisect_right
 from pathlib import Path
 from shutil import which
@@ -45,6 +46,8 @@ from PySide6.QtWidgets import (
 
 from catalog_schema import IMAGE_EXTENSIONS, LIBRARY_EXTENSIONS, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS, init_db, init_review
 from file_actions import copy_paths, file_menu
+import index_control
+from review_index import IndexPill, ready
 from review_bookmarks import (BookmarkDialog, BookmarkTimeline, delete_bookmark,
                               load_bookmarks, save_bookmark, source_key)
 from review_theme import ThemeMenu, voice_colour
@@ -127,10 +130,12 @@ class ImportWorker(QThread):
 
     def run(self):
         conn = None
+        activity = index_control.Activity("worker")
         try:
             paths = {}
             errors = []
             seen = 0
+            next_check = 0
 
             def scan_error(error):
                 errors.append(str(error))
@@ -143,6 +148,15 @@ class ImportWorker(QThread):
                 for candidate in candidates:
                     if self.isInterruptionRequested():
                         return
+                    if time.monotonic() >= next_check:
+                        if index_control.paused():
+                            activity.update("paused")
+                            while index_control.paused():
+                                if self.isInterruptionRequested():
+                                    return
+                                self.msleep(250)
+                            activity.update("active")
+                        next_check = time.monotonic() + .25
                     if candidate.suffix.lower() not in LIBRARY_EXTENSIONS:
                         continue
                     try:
@@ -163,6 +177,7 @@ class ImportWorker(QThread):
         except Exception as error:
             self.failed.emit(str(error))
         finally:
+            activity.close()
             if conn is not None:
                 conn.close()
 
@@ -340,6 +355,7 @@ class OphanimAVPlayer(QMainWindow):
         self.setWindowTitle("OphanimAV Review Player")
         available = QApplication.primaryScreen().availableGeometry()
         self.resize(min(1460, available.width()), min(870, available.height() - 35))
+        self.index_presence = index_control.Activity("player")
         self._build_ui()
         font = QFont("Inter")
         font.setPointSizeF(10)
@@ -405,6 +421,8 @@ class OphanimAVPlayer(QMainWindow):
         library_title.setObjectName("paneTitle")
         header.addWidget(library_title)
         header.addStretch(1)
+        self.index_pill = IndexPill(self)
+        header.addWidget(self.index_pill)
         self.refresh_button = QPushButton("Refresh")
         self.refresh_button.setIcon(self.style().standardIcon(QStyle.SP_BrowserReload))
         self.refresh_button.clicked.connect(lambda: self._refresh_catalog(force=True))
@@ -1763,7 +1781,7 @@ class OphanimAVPlayer(QMainWindow):
         return Path(row["work_dir"]) if row else None
 
     def _language_dialog(self, path, *, retry=False):
-        if self.speech_job is not None or not path:
+        if self.speech_job is not None or not path or not ready(self):
             return
         saved = self._saved_speech(path)
         metadata = language_metadata(saved)
@@ -1795,6 +1813,9 @@ class OphanimAVPlayer(QMainWindow):
         self._start_index_job(arguments, f"Transcribing on CPU · {path.name}", speech_path=path)
 
     def _start_index_job(self, arguments, message, paths=None, *, speech_path=None):
+        if not ready(self):
+            self.pending_subtitles = None
+            return
         launcher = index_launcher()
         try:
             self.speech_log = tempfile.TemporaryFile()
@@ -1844,7 +1865,9 @@ class OphanimAVPlayer(QMainWindow):
         self._update_actions()
         self.refresh_open_after_job = True
         self._refresh_catalog(force=True)
-        if result:
+        if result == 75 and index_control.paused():
+            self.intake_status.setText("Indexing paused · resume from the indexing menu to start a task.")
+        elif result:
             self.intake_status.setText("Indexing finished with errors")
             QMessageBox.warning(self, "Media indexing", output or f"Exit code {result}")
         elif finished_path is not None:
@@ -1874,7 +1897,7 @@ class OphanimAVPlayer(QMainWindow):
         self.add_folder_button.setEnabled(enabled)
 
     def _start_import(self, selections):
-        if self.import_worker is not None:
+        if self.import_worker is not None or not ready(self):
             return
         self._set_import_controls(False)
         self.intake_status.setText("Reading filenames and dates…")
@@ -2634,6 +2657,8 @@ class OphanimAVPlayer(QMainWindow):
         self.audio_player.release()
         self.vlc_instance.release()
         self.conn.close()
+        self.index_pill.timer.stop()
+        self.index_presence.close()
         super().closeEvent(event)
 
 

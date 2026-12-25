@@ -35,6 +35,8 @@ from PySide6.QtWidgets import (
 )
 
 from review_bookmarks import source_key, timestamp
+from index_control import paused
+from review_index import IndexPill, ready
 from review_theme import voice_colour
 from speaker_diarization import VECTOR_SIZE
 from speaker_matching import cache_vectors, clean_spans, load_vectors, name_key, references, suggest, unit, voice_sets
@@ -49,11 +51,14 @@ from speaker_review import (
 
 def analyze_dialog(parent, path):
     """Keep inference outside the player. Closing the progress window cancels it."""
+    if not ready(parent):
+        return None
     dialog = QDialog(parent)
     dialog.setWindowTitle("Confirm speakers")
     dialog.setMinimumWidth(430)
     layout = QVBoxLayout(dialog)
     status = QLabel("Reading the audio track locally…")
+    layout.addWidget(IndexPill(dialog))
     layout.addWidget(status)
     bar = QProgressBar()
     bar.setRange(0, 0)
@@ -411,7 +416,9 @@ class SpeakerDialog(QDialog):
         self.redo = button("Redo", self._redo)
         for sequence, action in (("Ctrl+Z", self._undo), ("Ctrl+Shift+Z", self._redo), ("Ctrl+Y", self._redo)):
             QShortcut(QKeySequence(sequence), self, activated=action)
-        row(layout, self.summary, None, self.undo, self.redo, self.learn, self.set_button)
+        self.index_pill = IndexPill(self)
+        self.index_pill.resumed.connect(self._start_job)
+        row(layout, self.summary, None, self.index_pill, self.undo, self.redo, self.learn, self.set_button)
         self.match_status = QLabel()
         self.match_status.setTextFormat(Qt.PlainText)
         self.match_status.setObjectName("summary")
@@ -672,6 +679,9 @@ class SpeakerDialog(QDialog):
             return
         missing = sorted(set(self.spans.values()) - self.vectors.keys())
         if not missing:
+            return
+        if paused():
+            self.match_status.setText("Voice matching paused. You can still play and correct passages.")
             return
         self.match_status.setText("Preparing voice matches locally… You can keep reviewing.")
         job = self.job = QProcess(self)

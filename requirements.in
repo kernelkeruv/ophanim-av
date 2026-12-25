@@ -7,6 +7,7 @@ transformers
 sentencepiece
 accelerate
 python-vlc
+psutil>=5.9
 PySide6
 pyannote.audio
 sherpa-onnx==2.0.4

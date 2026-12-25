@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from catalog_prune import reconcile
+from index_control import start_worker, worker_threads
 from catalog_schema import IMAGE_EXTENSIONS, LIBRARY_EXTENSIONS, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS, init_db, init_review
 from speech_languages import (MODES, TRANSLATION_CODES, cue_digest, detect_languages,
                               language_metadata, mt_code, translate_segments, translation_model)
@@ -261,7 +262,7 @@ def transcribe(
             model_name,
             device=device,
             compute_type=compute_type,
-            cpu_threads=max(1, min(8, os.cpu_count() or 4)),
+            cpu_threads=worker_threads(),
             num_workers=1,
         )
         if (mixed or language not in (None, "en") or task == "translate") and not model.model.is_multilingual:
@@ -955,8 +956,6 @@ def process_media(
             except Exception:
                 logging.exception("Speaker diarization failed; continuing")
         stage("write_subtitles", write_subtitles, work_dir, segments)
-        add_transcript(conn, media_id, segments)
-        add_transcript_words(conn, media_id, segments)
         all_events.extend({
             "start": segment["start"],
             "end": segment["end"],
@@ -1014,7 +1013,6 @@ def process_media(
                 else:
                     logging.exception("Object tracking failed; continuing")
 
-    stage("add_events", add_events, conn, media_id, all_events)
     review_intervals = merge_review_intervals(all_events, source_duration)
     json_dump(work_dir / "review-intervals.json", review_intervals)
     performance["segments"] = len(segments)
@@ -1025,8 +1023,14 @@ def process_media(
     manifest["analysis"]["performance"] = performance
     json_dump(work_dir / "performance-metrics.json", performance)
     json_dump(work_dir / "manifest.json", manifest)
-    conn.execute("UPDATE media SET status='complete', error=NULL, indexed_at=? WHERE id=?", (now_iso(), media_id))
-    conn.commit()
+    # The player needs the SQLite writer for bookmarks, corrections and speaker labels.
+    # Keep native inference, file I/O and possible pauses outside this transaction.
+    with conn:
+        if not args.skip_transcription:
+            add_transcript(conn, media_id, segments)
+            add_transcript_words(conn, media_id, segments)
+        add_events(conn, media_id, all_events)
+        conn.execute("UPDATE media SET status='complete', error=NULL, indexed_at=? WHERE id=?", (now_iso(), media_id))
     logging.info("Complete %s", source)
 
 
@@ -1610,6 +1614,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    start_worker(scheduled=os.getenv("OPHANIM_AV_SCHEDULED") == "1")
     if args.detect_language:
         if not args.file or not args.file.is_file():
             raise SystemExit("Language detection requires one existing --file")

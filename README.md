@@ -189,6 +189,33 @@ python speech_languages.py --install-translation
 
 Speaker review uses [sherpa-onnx](https://k2-fsa.github.io/sherpa/onnx/speaker-diarization/models.html) with pyannote segmentation and WeSpeaker embeddings on the first audio track. It works independently of optional indexer diarization. Translation uses [Whisper](https://github.com/openai/whisper), [M2M100](https://huggingface.co/facebook/m2m100_418M) and [Helsinki-NLP OPUS-MT for English to German](https://huggingface.co/Helsinki-NLP/opus-mt-en-de) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
+## Pause indexing during playback
+
+Click the pill beside **Recording library** to pause local indexing and model work, resume it, or set the CPU limit while a player window is open. The controls also appear in **Confirm speakers** and the language and speaker analysis dialogs. Playback, existing captions, bookmarks and manual corrections stay available during a pause.
+
+| Pill | Meaning |
+| --- | --- |
+| Green · Indexing | An import, indexer or analysis task is running. The percentage shows the CPU limit. |
+| Red · Manual | No tasks are running. Only work you start can run. |
+| Yellow · Paused | Active tasks are suspended and new work is blocked. **Pausing…** allows a database save to finish first. |
+| Blue · Ready | No tasks are running and the player allows scheduled runs. The system timer and bulk analysis settings still apply. |
+
+On Fedora, indexing and model workers share a lower-priority pool of logical CPUs. The default **25%** uses four of 16 CPUs. Choose **12%** for a smaller pool, **50%** for more throughput or **Standby · 0%** to pause work until the last player closes. With the player closed the pool uses up to half the available CPUs, capped at eight. The percentages are approximate on smaller machines. GPU use is outside this CPU limit.
+
+**Pause until resumed** stays in effect across player restarts. **Pause for** resumes automatically when the time expires. A suspended process keeps its place and its allocated memory. Keep the worker running to resume it. Ending the process or rebooting discards unsaved progress. **Manual indexing only** skips future scheduled runs and allows explicitly requested jobs to continue.
+
+| Terminal command | Effect |
+| --- | --- |
+| `ophanim-pause` or `ophanim-standby` | Pause until you resume. |
+| `ophanim-timeout 15m` | Pause temporarily. Durations accept `s`, `m` or `h`. A number alone means minutes. |
+| `ophanim-resume` | Resume suspended tasks. Leaving player standby this way restores the 25% limit. |
+| `ophanim-index --status` | Show the current state, number of tasks and CPU setting. |
+| `ophanim-index --limit 0` | Use standby whenever the player is open. Other choices are `12`, `25` and `50`. |
+| `ophanim-index --manual` | Allow only manually requested tasks. |
+| `ophanim-index --automatic` | Allow configured scheduled runs. This leaves the existing timer and analysis settings unchanged. |
+
+Pause controls apply to OphanimAV indexing, imports, Whisper, translation, speaker analysis, sound and visual detection. Video exports, playback and unrelated applications run independently. Settings are stored locally in `~/.local/state/ophanim-av/`.
+
 ## Command line
 
 Use **File → Index one recording…** or `ophanim-index --file` to check a recording's SHA-256 and reuse matching speech results when available. These examples use a single local file.

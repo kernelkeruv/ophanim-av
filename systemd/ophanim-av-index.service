@@ -5,6 +5,7 @@ ConditionPathIsDirectory=/path/to/media
 [Service]
 Type=oneshot
 EnvironmentFile=/home/user/.config/ophanim-av/config.env
+Environment=OPHANIM_AV_SCHEDULED=1
 ExecStart=/home/user/.local/bin/ophanim-index
 WorkingDirectory=/home/user/dev/ophanim-av
 UMask=0077

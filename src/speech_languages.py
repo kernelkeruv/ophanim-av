@@ -7,6 +7,8 @@ import os
 import subprocess
 from pathlib import Path
 
+from index_control import worker_threads
+
 # Whisper uses jw for Javanese. The translation model uses jv.
 WHISPER_CODES = """
 af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo fr gl gu ha haw he hi hr ht
@@ -96,7 +98,7 @@ def detect_languages(source, model_name, duration):
     if not samples:
         return []
     model = WhisperModel(model_name, compute_type="int8", device="cpu", num_workers=1,
-                         cpu_threads=min(os.cpu_count() or 4, 8), local_files_only=True)
+                         cpu_threads=worker_threads(), local_files_only=True)
     if not model.model.is_multilingual:
         raise ValueError("Select a multilingual Whisper model to detect other languages.")
     votes = {}
@@ -126,7 +128,7 @@ def translate_segments(segments, source, target):
     tokenizer = sentencepiece.SentencePieceProcessor(model_file=str(directory / ("source.spm" if german else TOKENIZER)))
     decoder = sentencepiece.SentencePieceProcessor(model_file=str(directory / "target.spm")) if german else tokenizer
     translator = ctranslate2.Translator(str(directory), device="cpu", compute_type="int8",
-                                       intra_threads=min(6, os.cpu_count() or 4))
+                                       intra_threads=worker_threads(6))
     translated = []
     tags = [] if german else [f"__{source}__"]
     prefix = [] if german else [f"__{target}__"]

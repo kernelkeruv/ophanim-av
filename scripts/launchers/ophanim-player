@@ -6,7 +6,7 @@ case "${1:-}" in
     --inspect-*|--help|-h) exec "$APP_DIR/.venv/bin/python" "$APP_DIR/player.py" "$@" ;;
 esac
 source "${OPHANIM_AV_CONFIG:-$HOME/.config/ophanim-av/config.env}"
-export OPHANIM_AV_DERIVED
+export OPHANIM_AV_DERIVED OPHANIM_AV_ENABLE_ANALYSIS
 if [[ ! -d "$OPHANIM_AV_DERIVED" ]]; then
     printf 'OphanimAV library directory unavailable: %s\n' "$OPHANIM_AV_DERIVED" >&2
     exit 2

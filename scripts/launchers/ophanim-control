@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+action="${0##*/}"
+if [[ "$0" != */* ]]; then
+    exec ophanim-index "--${action#ophanim-}" "$@"
+fi
+exec "${0%/*}/ophanim-index" "--${action#ophanim-}" "$@"
