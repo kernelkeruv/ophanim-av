@@ -20,6 +20,8 @@ These instructions cover the [multilingual review branch](https://github.com/ker
 
 **Add files…** and **Add folder…** catalog locations and dates. Folder imports include subfolders. Search filenames and paths, combine the **Case**, **Folder**, **From** and **To** filters, or narrow the results by analysis status.
 
+Both dialogs open with the **Path** field selected. Type or paste a local path or a `file:///` link, then press **Enter** or click **Go** to browse there. **Ctrl+L** selects the path again. In **Add files…**, a full file path selects that file for **Open**. In **Add folder…**, use **Choose** to confirm the folder.
+
 - **Tag a selection.** Right-click one or more filenames, or the name above playback, and choose **Add tag / case / collection**. Pick an existing label or **New tag / case / collection…**. For long lists, **Find existing…** searches by part of a name or case number. A check mark means every selected file has that label.
 - **Organize recordings.** Use **Organize selection…** to remove a label or enter a known recording date. The HRTO and LTB shortcuts also search paths. A named collection matches its assigned files.
 - **Check dates and sort.** Hover over a row to see the path and date source. Automatic dates come from the filename, an enclosing folder or the file's modification time, in that order. Use **Group by**, **Sort by** or the column headings to change the view.

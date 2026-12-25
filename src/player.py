@@ -6,6 +6,7 @@ import html
 import json
 import os
 import re
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -88,6 +89,116 @@ class PanelHandle(QSplitterHandle):
 class ReviewSplitter(QSplitter):
     def createHandle(self):
         return PanelHandle(self)
+
+
+class ImportDialog(QFileDialog):
+    """Keep the standard Qt browser, with a writable location bar in both import modes."""
+
+    def __init__(self, parent, *, folder=False):
+        super().__init__(parent)
+        self.setOption(QFileDialog.DontUseNativeDialog)
+        self.setWindowTitle("Add every supported media file in a folder" if folder else "Add media files")
+        self.setFileMode(QFileDialog.Directory if folder else QFileDialog.ExistingFiles)
+        self.setOption(QFileDialog.ShowDirsOnly, folder)
+        if not folder:
+            extensions = " ".join("*" + ext for ext in sorted(LIBRARY_EXTENSIONS))
+            self.setNameFilter(f"Media files ({extensions});;All files (*)")
+        self.setDirectory(str(Path.home()))
+        self.setLabelText(QFileDialog.LookIn, "&Path")
+        self.address = self.findChild(QComboBox, "lookInCombo")
+        self.address.setEditable(True)
+        self.address.setInsertPolicy(QComboBox.NoInsert)
+        self.address.setCompleter(None)
+        self.address.setToolTip("Type or paste a local path and press Enter. Ctrl+L selects the current path.")
+        self.path_edit = self.address.lineEdit()
+        self.path_edit.setClearButtonEnabled(True)
+        self.path_edit.setPlaceholderText("Type or paste a folder path" if folder else "Type or paste a file or folder path")
+        self.filename = self.findChild(QLineEdit, "fileNameEdit")
+        self.go = QPushButton("Go")
+        self.go.setAutoDefault(False)
+        self.go.clicked.connect(self._navigate)
+        self.layout().itemAtPosition(0, 1).layout().insertWidget(1, self.go)
+        self.error = QLabel()
+        self.error.setProperty("warning", True)
+        self.error.setTextFormat(Qt.PlainText)
+        self.error.setWordWrap(True)
+        self.error.hide()
+        self.layout().addWidget(self.error, self.layout().rowCount(), 0, 1, -1)
+        self.path_edit.textChanged.connect(self.error.hide)
+        self.confirm = self.findChild(QDialogButtonBox).button(QDialogButtonBox.Open)
+        self.path_edit.textEdited.connect(lambda text: self.confirm.setEnabled(bool(text.strip())))
+        self.address.installEventFilter(self)
+        self.path_edit.installEventFilter(self)
+        QShortcut(QKeySequence("Ctrl+L"), self, activated=self._edit_path)
+        self.resize(max(self.width(), 860), max(self.height(), 510))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.address.setFocus()
+
+    def _edit_path(self):
+        self.address.setFocus()
+        self.path_edit.selectAll()
+
+    def eventFilter(self, watched, event):
+        if (event.type() == QEvent.FocusIn and watched is self.address
+                and event.reason() != Qt.MouseFocusReason and not self.path_edit.isModified()):
+            # The combo box resets the selection while processing focus-in.
+            QTimer.singleShot(0, self.path_edit, self.path_edit.selectAll)
+        if (event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Return, Qt.Key_Enter)
+                and watched in (self.address, self.path_edit) and not self.address.view().isVisible()):
+            self._navigate()
+            return True
+        return super().eventFilter(watched, event)
+
+    def _navigate(self):
+        text = self.path_edit.text().strip()
+        try:
+            if len(text) >= 2 and text[0] in "\"'" and text[-1] == text[0]:
+                quoted = shlex.split(text)
+                if len(quoted) != 1:
+                    raise ValueError("Enter a single file or folder path.")
+                text = quoted[0]
+            if text.lower().startswith("file:"):
+                url = QUrl(text)
+                if not url.isValid() or url.host() not in ("", "localhost"):
+                    raise ValueError("Enter a local file or folder path.")
+                url.setHost("")
+                text = url.toLocalFile()
+            if not text:
+                raise ValueError("Enter a path.")
+            path = Path(self.directory().absolutePath()) / Path(text).expanduser()
+            folder = path.is_dir()
+            if not folder:
+                if self.fileMode() == QFileDialog.Directory:
+                    raise ValueError("Choose an existing folder.")
+                if not path.is_file():
+                    raise ValueError("File or folder not found. Check the path and try again.")
+                if path.suffix.lower() not in LIBRARY_EXTENSIONS:
+                    raise ValueError("Choose a supported audio, video or image file.")
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.error.setText(str(exc))
+            self.error.show()
+            self._edit_path()
+            return False
+
+        # The list and detail views share their selection even when setDirectory()
+        # resolves to the current folder. Drop any old choices before navigating.
+        self.findChild(QListView, "listView").selectionModel().clear()
+        self.filename.clear()
+        self.setDirectory(str(path if folder else path.parent))
+        self.address.setEditText(self.directory().absolutePath())
+        if not folder:
+            self.selectFile(str(path))
+        self.confirm.setEnabled(bool(self.selectedFiles()))
+        self.filename.setFocus()
+        return not folder or self.fileMode() == QFileDialog.Directory
+
+    def accept(self):
+        # Clicking Open or Choose after pasting must never import the previous location.
+        if self.path_edit.isModified() and not self._navigate():
+            return
+        super().accept()
 
 
 class PhotoView(QWidget):
@@ -1924,21 +2035,20 @@ class OphanimAVPlayer(QMainWindow):
             self.intake_status.setText(output.splitlines()[-1] if output else "Indexing finished")
 
     def _add_files(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(
-            self,
-            "Add media files",
-            str(Path.home()),
-            "Media files (" + " ".join("*" + ext for ext in sorted(LIBRARY_EXTENSIONS)) + ");;All files (*)",
-        )
-        if paths:
-            self._start_import(paths)
+        self._pick_media(folder=False)
 
     def _add_folder(self) -> None:
-        path = QFileDialog.getExistingDirectory(
-            self, "Add every supported media file in a folder", str(Path.home())
-        )
-        if path:
-            self._start_import([path])
+        self._pick_media(folder=True)
+
+    def _pick_media(self, *, folder):
+        dialog = ImportDialog(self, folder=folder)
+        try:
+            if dialog.exec() == QDialog.Accepted:
+                paths = dialog.selectedFiles()
+                if paths:
+                    self._start_import(paths)
+        finally:
+            dialog.deleteLater()
 
     def _set_import_controls(self, enabled: bool) -> None:
         self.add_files_button.setEnabled(enabled)
