@@ -3,7 +3,7 @@ a80d703b0a1823632fc84778909d01efb2de2286d31e37047910f87d1f3671e1  ./.github/work
 457f1ec0443854c143cac953abc1e0b5643e570caa605b0794e19ba6fed6c968  ./.gitignore
 f2eed41dd01d549604226c4748a30a2110bec5374dbcbe8f13735ec8849afe31  ./NOTICE.md
 20722526c09bf129ac6758b62d9bef87e02bce929b9b6a6a44bc82e472da73a1  ./PRIVACY-AUDIT.txt
-ee1994179b060061eb058cf205ada830c3fa198edfdb43ac49e1d45dc0ef1daa  ./README.md
+4bd7f3967663e34d5c2c94a9d393f6dcb2571fe5d011ce2254c75af8639d93fa  ./README.md
 96bbb0b5cb819e8ca90c2c2ab891e3547db9d255d401b5bff6cfd89f10bcbed8  ./SECURITY.md
 d25c7744245b675b6a6021fe6a1fcd123e6028af1eaa38fc0d98f445aa5996df  ./assets/icons/hicolor/1024x1024/apps/ophanimav.png
 8ae4895ecc4494ea370c1d21bf58705b118291f4b1929216cc63474f988ef2fd  ./assets/icons/hicolor/128x128/apps/ophanimav.png
@@ -61,7 +61,7 @@ bdbd14bb74f4f2c17b7333b0b6cbf0a144aba79f7264fe12f58cbd481eaa3132  ./src/review_v
 63e7a8b69ecd4a8fa99bed8cdaf756c0930c10c893c29de9cadc3b0986547a68  ./src/speaker_review.py
 a651f89cbf76d66f264096051f98e6e783d7f91507082e80df7b1fed3cd0c8f9  ./src/speech_languages.py
 eea512fe81f5bbb7916c227258baee250435de5cc7aa8211d960e9a01c286a12  ./src/studio_inspectors.py
-4927ad79d3e38b5987ff7cad21fe895eebbf2bf6cacb174d3917ee44669cda50  ./src/subtitle_files.py
+0e04434766ca546b7c2cc05a4310843b2b08cfb65ae81060cb1fc56355560ad6  ./src/subtitle_files.py
 6ebc6c8836817ed8569765816e0cfb958cbe972b52bc297febd41fdd357c33cc  ./src/video_editor.py
 d512b1c7608c7ec20cc906f536b727f775cd715494c0c0fcf91bfb6b3d66b136  ./src/video_edits.py
 cf4b579083befd93aea7f9f25c5578e143b29312c3b4b06814533cbaec7b85cf  ./src/yolo_auto.py
@@ -74,6 +74,6 @@ cfd047d9ee5dd6ca834597bc399dd56a4e819b04ae27a86df1f6f9e116f4a464  ./tests/test_a
 9bb081818936efdcdb282582e8ebb2bfe0411434c461796f10372428322ce968  ./tests/test_languages.py
 55811776823bf70920b91c24ca06ca1aed68527e7f2027a2f062a05aee66f8ab  ./tests/test_review_tools.py
 acaaa4e85bf5adcca3e5194bcfdc01d7f5cca94e8e1a6d17002a061403f4afb3  ./tests/test_speaker_matching.py
-9dab1aa74a082a4c5cdd7b3dc7250ef2e871f7b2f83dd1cbb7cefaff87622d00  ./tests/test_subtitle_files.py
+2a35b8912292fe2c23a4521f2ea480b491c2b76582255bdbfd8fa0d6be91e4e8  ./tests/test_subtitle_files.py
 9d568a9c31e0e551c1a8111457b6ed3f8219bd7502c7c2edd8e1b7ce077dd32b  ./tests/test_themes.py
 63e2f4241a6db100d9b25b58610113e052fc5847dad778d61d2a29429d05919b  ./tests/test_timeline.py

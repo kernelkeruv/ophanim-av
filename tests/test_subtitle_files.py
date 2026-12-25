@@ -25,7 +25,7 @@ from review_bookmarks import source_key
 from review_captions import CaptionTrack
 from review_speakers import SpeakerDialog
 from speaker_review import SpeakerReview, Turn, save_review
-from subtitle_files import SubtitleFiles, extract_embedded, open_local, write_new
+from subtitle_files import SubtitleFiles, choose_destination, extract_embedded, open_local, write_new
 
 
 class SubtitleFileTests(unittest.TestCase):
@@ -71,7 +71,10 @@ class SubtitleFileTests(unittest.TestCase):
         files = self.files()
         by_name = {item.path.name: item.path for item in files.items}
         self.assertEqual(files.items[0].title, "Speaker-labelled transcript")
-        txt = by_name["transcript.speakers.txt"]
+        txt = by_name["Sample 'one'.txt"]
+        self.assertEqual(files.items[0].suggested_name, txt.name)
+        self.assertEqual(by_name["Sample 'one'.original.txt"].read_bytes(), originals[self.analysis / "transcript.txt"])
+        self.assertEqual(by_name["Sample 'one'.json"].read_bytes(), originals[self.analysis / "transcript.json"])
         before = txt.read_text()
         self.assertIn("[00:00:00.100 – 00:00:01.019] [Zoë & Lee · confirmed / Speaker 2 · confirmed]", before)
         self.assertIn("Zoë & Lee · suggested / Speaker 2 · suggested", before)
@@ -79,14 +82,14 @@ class SubtitleFileTests(unittest.TestCase):
         self.assertEqual(before.count("First."), 1)
         self.assertIn("04.000] [noise]", before)
         for ext in ("srt", "vtt"):
-            path = by_name["transcript.speakers." + ext]
+            path = by_name["Sample 'one'." + ext]
             cues = CaptionTrack(path).cues
             self.assertEqual(path.parent, txt.parent)
             self.assertEqual(len(cues), 3)
             self.assertEqual(cues[0][:2], (100, 1019))
             self.assertIn("Zoë & Lee · confirmed", cues[0][2])
             self.assertEqual(cues[2][2], "[noise]")
-        turns = json.loads(by_name["speaker-turns.json"].read_text())["turns"]
+        turns = json.loads(by_name["Sample 'one'.speaker-turns.json"].read_text())["turns"]
         self.assertEqual((turns[0]["end_ms"], turns[1]["start_ms"]), (710, 710))
         self.assertEqual(turns[1]["speaker"], "Speaker 2")
         self.assertFalse(turns[2]["confirmed"])
@@ -121,6 +124,62 @@ class SubtitleFileTests(unittest.TestCase):
         self.assertTrue(changed.errors)
         self.assertFalse(any("Speaker" in f.title for f in changed.items))
 
+    def test_recording_names_keep_dots_and_old_snapshot_paths(self):
+        other = self.root / "Interview.Été.02.m4a"
+        other.touch()
+        key = source_key(other)
+        self.review.revision = 0
+        save_review(self.db, key, self.review)
+        self.source = other
+        files = self.files()
+        reviewed = [item for item in files.items if item.title.startswith("Speaker-labelled ")]
+        self.assertEqual({item.path.name for item in reviewed},
+                         {"Interview.Été.02.txt", "Interview.Été.02.srt", "Interview.Été.02.vtt"})
+        # Simulate a folder from the previous version and confirm reopening it is additive.
+        previous = {}
+        digest = hashlib.sha256()
+        for item in reviewed:
+            self.assertEqual(item.suggested_name, item.path.name)
+            old = item.path.with_name("transcript.speakers" + item.path.suffix)
+            item.path.rename(old)
+            previous[old] = old.read_bytes()
+            digest.update(old.name.encode())
+            digest.update(hashlib.sha256(previous[old]).digest())
+        self.assertEqual(reviewed[0].path.parent.name, digest.hexdigest()[:24])
+        self.assertEqual(self.files().items, files.items)
+        for item, (old, data) in zip(reviewed, previous.items()):
+            self.assertEqual(old.read_bytes(), data)
+            self.assertEqual(item.path.read_bytes(), data)
+
+    def test_plain_transcripts_and_repeat_export(self):
+        with self.db:
+            self.db.execute("DELETE FROM review_speakers")
+        write_subtitles(self.analysis, self.rows)
+        files = self.files()
+        for ext in (".txt", ".srt", ".vtt"):
+            item = next(f for f in files.items if f.path.suffix == ext)
+            self.assertEqual(item.path.name, self.source.stem + ext)
+            self.assertEqual(item.suggested_name, item.path.name)
+            self.assertEqual(item.path.read_bytes(), (self.analysis / ("transcript" + ext)).read_bytes())
+        files.destination.mkdir()
+        name = "Sample 'one'.srt"
+        (files.destination / name).write_text("keep")
+        with patch.object(QFileDialog, "getSaveFileName", return_value=("", "")) as dialog:
+            self.assertIsNone(choose_destination(None, files.destination, name))
+            self.assertEqual(Path(dialog.call_args.args[2]).name, "Sample 'one' (2).srt")
+        self.assertEqual((files.destination / name).read_text(), "keep")
+
+    def test_long_unicode_stem_leaves_room_for_qualifiers(self):
+        self.source = self.root / ("é" * 125 + ".m4a")
+        self.source.touch()
+        self.review.revision = 0
+        save_review(self.db, source_key(self.source), self.review)
+        write_subtitles(self.analysis, self.rows)
+        files = self.files()
+        self.assertTrue(all(len(f.path.name.encode("utf-8")) <= 255 for f in files.items))
+        self.assertIn(self.source.with_suffix(".srt").name, {f.path.name for f in files.items})
+        self.assertTrue(any(f.path.name.endswith(".original.srt") for f in files.items))
+
     def test_translated_bilingual_sidecar_loaded_and_stale_files(self):
         write_subtitles(self.analysis, self.rows)
         original = self.analysis / "transcript.srt"
@@ -134,9 +193,9 @@ class SubtitleFileTests(unittest.TestCase):
         paths = {f.path.name: f.path for f in self.files(external=[loaded]).items}
         self.assertIn(loaded, paths.values())
         self.assertIn(sidecar, paths.values())
-        self.assertIn("translation.de.vtt", paths)
-        self.assertIn("Zwei.", paths["translation.de.speakers.txt"].read_text())
-        self.assertEqual(CaptionTrack(paths["both.de.srt"]).at(300), "First.\nSecond.\nZwei.")
+        self.assertIn("Sample 'one'.translation.de.vtt", paths)
+        self.assertIn("Zwei.", paths["Sample 'one'.translation.de.speakers.txt"].read_text())
+        self.assertEqual(CaptionTrack(paths["Sample 'one'.both.de.srt"]).at(300), "First.\nSecond.\nZwei.")
         original.write_text("1\n00:00:00,000 --> 00:00:01,020\nEdited.\n")
         self.assertFalse(any("translation.de" in f.path.name or "both.de" in f.path.name for f in self.files().items))
         unindexed = SubtitleFiles(self.db, self.root, self.source, None, None, external=[loaded])
@@ -158,7 +217,7 @@ class SubtitleFileTests(unittest.TestCase):
         files = self.files()
         self.assertIn("First.", files.items[0].path.read_text())
         self.assertEqual(bad.read_text(), "No timestamps")
-        reviewed = next(f for f in files.items if f.path.name == "transcript.speakers.srt")
+        reviewed = next(f for f in files.items if f.path.name == "Sample 'one'.srt")
         self.assertEqual(self.files(external=[reviewed.path]).items, files.items)
 
     def test_show_in_folder_and_open_use_the_selected_file(self):
@@ -191,7 +250,7 @@ class SubtitleFileTests(unittest.TestCase):
         window.details.setCurrentIndex(2)
         output = window.output_list.item(0).data(OUTPUT_ROLE)
         self.assertEqual(output.title, "Speaker-labelled transcript")
-        self.assertIn("transcript.speakers.txt", window.output_list.item(0).text())
+        self.assertIn("Sample 'one'.txt", window.output_list.item(0).text())
         self.assertEqual(window.output_path.text(), str(output.path))
         with patch("player.open_local") as open_file:
             window.reveal_button.click()

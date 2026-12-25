@@ -28,6 +28,28 @@ class Output:
     suggested_name: str = ""  # Empty for analysis outputs which only have Open and Show in folder.
 
 
+def _filename(stem, ending):
+    """Leave room for the extension on filesystems with 255-byte names."""
+    raw = stem.encode("utf-8")
+    limit = 255 - len(ending.encode("utf-8"))
+    if len(raw) > limit:
+        tag = "-" + hashlib.sha256(raw).hexdigest()[:10]
+        stem = raw[:limit - len(tag)].decode("utf-8", errors="ignore") + tag
+    return stem + ending
+
+
+def recording_filename(source, role, reviewed=False):
+    """Use the recording name for the primary transcript and keep other tracks distinct."""
+    stem, ext = os.path.splitext(role)
+    if stem == "transcript.speakers":
+        qualifier = ""
+    elif stem == "transcript":
+        qualifier = ".original" if reviewed and ext != ".json" else ""
+    else:
+        qualifier = "." + stem
+    return _filename(source.stem, qualifier + ext)
+
+
 def write_new(path, data):
     """Exclusive creation also protects originals if a file appears during Save As."""
     with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as handle:
@@ -116,6 +138,7 @@ class SubtitleFiles:
                                 for r in rows if r["speaker"]}
             identity = hashlib.sha256(json.dumps(self.key).encode()).hexdigest()[:24]
             self.root = derived / "review-files" / identity
+            self._name_analysis_files(work)
             self._generate(tracks, rows)
             for code, title, path in tracks:
                 if code == "loaded":
@@ -135,21 +158,38 @@ class SubtitleFiles:
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as error:
             self.errors.append(str(error))
 
-    def _existing(self, title, path):
+    def _existing(self, title, path, *, suggested_name=None):
         if path not in self._seen and path.is_file() and path.stat().st_size:
             self._seen.add(path)
-            name = path.name if path.name.startswith(self.source.stem + ".") else f"{self.source.stem}.{path.name}"
-            self.items.append(Output(title, path, name))
+            if not suggested_name:
+                suggested_name = (path.name if path.name.startswith(self.source.stem + ".")
+                                  else f"{self.source.stem}.{path.name}")
+            self.items.append(Output(title, path, suggested_name))
+
+    def _name_analysis_files(self, work):
+        # The indexer and translation checks still read the fixed names in the analysis folder.
+        # Give Files and Show in folder recording-specific copies without touching those inputs.
+        groups = {}
+        for item in self.items:
+            path = item.path
+            if path.parent == work and (path.stem in ("transcript", "diarization")
+                                        or path.stem.startswith("translation.")):
+                groups.setdefault(path.stem, []).append(item)
+        for group in groups.values():
+            self._snapshot([(item.title, item.path.name, item.path.read_bytes()) for item in group])
+            for item in group:
+                self.items.remove(item)
 
     def _snapshot(self, files):
-        # Keep sibling files together. Never rewrite a file the user opened.
+        # Hash the stable roles so older links and the new filenames share the same folder.
         digest = hashlib.sha256()
         for _, filename, data in files:
             digest.update(filename.encode())
             digest.update(hashlib.sha256(data).digest())
         folder = self.root / digest.hexdigest()[:24]
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        for title, filename, data in files:
+        for title, role, data in files:
+            filename = recording_filename(self.source, role, bool(self.review or self.suggestions))
             path = folder / filename
             try:
                 write_new(path, data)
@@ -157,7 +197,7 @@ class SubtitleFiles:
                 if path.is_symlink() or path.read_bytes() != data:
                     self.errors.append(f"Local copy changed outside OphanimAV. Move it aside first.\n{path}")
                     continue
-            self._existing(title, path)
+            self._existing(title, path, suggested_name=filename)
 
     def labels(self, cues):
         rows = [dict(start=a / 1000, end=b / 1000, text=text) for a, b, text in cues]
@@ -260,7 +300,8 @@ class SubtitleFiles:
                 if not track.cues:
                     raise ValueError("No readable text cues in this subtitle stream.")
                 data = subtitle_bytes(track.cues, "srt", self.labels(track.cues))
-            item = Output("Embedded", self.source, f"{self.source.stem}.embedded-{index + 1}{suffix}.srt")
+            name = _filename(self.source.stem, f".embedded-{index + 1}{suffix}.srt")
+            item = Output("Embedded", self.source, name)
             return self.export(parent, item, data=data)
         except (OSError, ValueError) as error:
             QMessageBox.warning(parent, "Could not extract subtitles", str(error))
@@ -296,8 +337,8 @@ def choose_destination(parent, directory, filename):
     proposed = directory / filename
     suffix = proposed.suffix
     i = 2
-    while proposed.exists():
-        proposed = directory / f"{Path(filename).stem} ({i}){suffix}"
+    while proposed.exists() or proposed.is_symlink():
+        proposed = directory / _filename(Path(filename).stem, f" ({i}){suffix}")
         i += 1
     while True:
         result, _ = QFileDialog.getSaveFileName(parent, "Export a new copy", str(proposed),

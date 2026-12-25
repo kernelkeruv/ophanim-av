@@ -116,12 +116,14 @@ Review captions and interactive boxes are display overlays. An annotated preview
 
 In **Files**, select a subtitle or transcript and choose **Export selected…** to save a new copy. Double-click to open it, or use **Show in folder** to locate it. Right-click a file for the same actions and **Copy path**. You can also right-click a library filename or the transcript and choose **Subtitle and transcript files**. Right-click **CC** to reach the files for the playing recording.
 
-| Result | Files |
+OphanimAV names each transcript after its recording. For example, `Interview 01.m4a` produces `Interview 01.srt`, `Interview 01.vtt` and `Interview 01.txt`. When speaker labels are available, those files include them. The plain versions use `.original`. If a name is taken in the export folder, the next copy gets a number such as `Interview 01 (2).srt`.
+
+| Result | Example files for Interview 01 |
 | --- | --- |
-| Captions and text | `transcript.srt`, `transcript.vtt`, `transcript.txt`, `transcript.json` |
-| Speaker-labelled text and captions | `transcript.speakers.txt`, `transcript.speakers.srt`, `transcript.speakers.vtt` |
-| Speaker passage times and decisions | `speaker-turns.json` with each split, current group, name and confirmation status |
-| Translations | `translation.en.srt`, `translation.de.vtt` and matching `.meta.json` records |
+| Primary captions and text | `Interview 01.srt`, `Interview 01.vtt`, `Interview 01.txt` |
+| Plain copies alongside speaker labels | `Interview 01.original.srt`, `Interview 01.original.vtt`, `Interview 01.original.txt` |
+| Transcript data and speaker decisions | `Interview 01.json`, `Interview 01.speaker-turns.json` |
+| Translations | `Interview 01.translation.en.srt`, `Interview 01.translation.de.vtt` |
 | Visual review | `annotated-preview.mp4`, `detected-image.jpg`, `object-index.json`, `av-context-index.json` |
 | Audio events | `sound-index.json` |
 | Full indexing pass | `manifest.json`, `review-intervals.json`, `performance-metrics.json` |
