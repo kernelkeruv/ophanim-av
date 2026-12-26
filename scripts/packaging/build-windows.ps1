@@ -7,7 +7,7 @@ $distRoot = Join-Path $root "dist\windows"
 $pyDistRoot = Join-Path $root "dist\OphanimAV"
 
 python -m pip install --upgrade pip
-python -m pip install pyinstaller
+python -m pip install pyinstaller 'pillow-heif>=1.0'
 
 dotnet tool install --global wix --version 5.0.0
 $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"

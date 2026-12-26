@@ -1,19 +1,59 @@
 # OphanimAV Reviewer
 
+**[Ophanim AV Cloud Lab](lab/README.md)** brings case review to a web browser. Run analysis on a private server, bring media in directly from connected storage, and pair the desktop player to upload originals or process selected jobs. [Hosting instructions](lab/DEPLOY.md) cover HTTPS, storage, backups and device access.
+
 OphanimAV is a desktop player for reviewing recordings on your own computer. Find a spoken phrase, compare a translation, check who spoke, or step through video one frame at a time. Mark the moments you want to revisit. Captions, review decisions and analysis stay separate from the source media.
 
 <img width="1600" height="900" alt="image" src="https://github.com/user-attachments/assets/7ae0bb96-e5f6-4ec6-8c31-77114bea4508" />
 
-[Quick start](#quick-start) · [Playback](#playback-controls) · [Subtitles](#languages-and-subtitles) · [Speakers](#confirm-speakers) · [Timeline](#clickable-timeline) · [Export](#edit-and-export-video) · [Fedora setup](#fedora-setup) · [Privacy](#privacy-and-storage)
+[Quick start](#quick-start) · [Cloud import](#import-cloud-media) · [Playback](#playback-controls) · [Subtitles](#languages-and-subtitles) · [Speakers](#confirm-speakers) · [Timeline](#clickable-timeline) · [Export](#edit-and-export-video) · [Fedora setup](#fedora-setup) · [Privacy](#privacy-and-storage)
 
 ## Quick start
 
-These instructions cover the [multilingual review branch](https://github.com/kernelkeruv/ophanim-av/tree/feature/multilingual-review-themes). If you are setting up the player for the first time, start with [Fedora setup](#fedora-setup).
+These instructions cover the player in this checkout. If you are setting up the player for the first time, start with [Fedora setup](#fedora-setup).
 
 1. Open `ophanim-player`. Drag a recording into the library and choose **Add to library** to start reviewing it immediately. To run local analysis as you import, select the stages you want and choose **Add and analyze**.
 2. Select a row and click **Play selected recording**, or double-click it. For photos, choose **View selected image**.
 3. Open **Transcript → Transcribe / translate…** for speech, or **Analyze timeline…** for movement, people, objects, scene changes and sound. You can run the stages separately.
 4. Click a timestamp to return to the source. Press **Ctrl+B** on a video frame to save a bookmark. Open **Files** to find captions, previews and analysis results.
+
+### Try the source build on Linux
+
+With Python 3.13, FFmpeg, ffprobe and VLC with libVLC installed, run these commands from the extracted source folder. This example uses a separate local library. The installed `ophanim-index` launcher takes priority if present, so use a matching version of the player and indexer.
+
+```bash
+python3.13 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.in
+export OPHANIM_AV_DERIVED="$HOME/.local/share/ophanim-av/cloud-review"
+python src/player.py
+```
+
+You can import, view and run video scene and motion analysis without downloading model weights. See [Prepare local models](#prepare-local-models) for the other analysis stages.
+
+## Import cloud media
+
+Choose **Cloud import…** in the recording library, or drop a downloaded ZIP into the player. OphanimAV copies your selection into the local library so you can disconnect the source and keep reviewing. Use **Add files…** or **Add folder…** instead if you already have permanent local copies and want to use them in place.
+
+| Source | What to choose |
+| --- | --- |
+| Google Drive | Mark files available offline in Drive for desktop, select a downloaded ZIP, or use an existing rclone remote. |
+| Google Photos | Download a selection from [Google Photos](https://photos.google.com/) or select one or more ZIP files from [Google Takeout](https://takeout.google.com/) together. An unpacked export folder works too. |
+| iCloud Drive | Download the files in Finder, File Explorer or [iCloud Drive](https://www.icloud.com/iclouddrive/). Choose the files or folder. You can also use a compatible rclone remote. |
+| iCloud Photos | In Apple Photos, choose **File → Export → Export Unmodified Original** or download originals from [iCloud Photos](https://www.icloud.com/photos/). Select the folder, files or ZIP. Include the HEIC or JPEG and the MOV from a Live Photo to review them separately. |
+| Other | Choose a synced folder, files, ZIP export or configured storage remote. |
+
+1. Choose **Files or ZIPs…** or **Folder…**. Folders include subfolders. Select ZIP files directly. The importer reads unencrypted stored or deflated media entries and skips nested archives and Apple Photos library packages.
+2. Check the selection and available space. All listed files start checked. Filtering keeps existing checks. Choose **Select only shown** to limit the import to your search results.
+3. Choose **Import** to review later, or **Import and analyze…** to choose local analysis stages after copying. Photos support object detection. Videos also support scene and motion analysis. Audio and video with sound support speech and sound analysis. The usual [local models](#prepare-local-models) are required for those stages.
+
+For a direct storage connection, install [rclone](https://rclone.org/) and configure a remote outside OphanimAV with `rclone config`. Use read-only access where available. Check that `rclone listremotes` works without prompting. Choose **Browse a configured rclone remote…**, select the remote and enter a relative path such as `Camera/2025`. **List files** scans that folder recursively. A blank path lists the entire remote. Only checked media files are downloaded. Download ZIP exports separately before opening them. Google Photos and iCloud Photos use downloads or exports.
+
+### Where copies go
+
+Copies live under `OPHANIM_AV_DERIVED/cloud-media/`, grouped by provider and the immediate parent folder when available. Search the library by provider or filename. Keep the library on a private local filesystem with hard-link support, outside any synced folder. The importer checks SHA-256 before reusing an existing file at the same destination. Different content with the same name gets a hash suffix. Stopping keeps completed imports and discards unfinished transfers. Each import is a snapshot. Run it again for new files.
+
+For Google Takeout, a matching `.supplemental-metadata.json` or `.json` beside the file supplies the capture time for the copy when available. Otherwise the importer uses the file or ZIP timestamp when available. The normal [recording date rules](#recording-library) still apply. The importer leaves the media bytes intact, including embedded location data, and does not copy the JSON sidecars.
 
 ## Recording library
 
@@ -138,12 +178,7 @@ Use **Inspect** for media metadata, image SHA-256 and perceptual hashes, or Appl
 
 ## Fedora setup
 
-For a fresh checkout, clone the branch that contains these controls. If you already have it, start in its repository root.
-
-```bash
-git clone --single-branch --branch feature/multilingual-review-themes https://github.com/kernelkeruv/ophanim-av.git ophanim-av-review
-cd ophanim-av-review
-```
+Start in the repository root or the extracted source folder containing `src/cloud_import.py`. If you already have a Python 3.13 environment for this player, install `pillow-heif>=1.0` there to open HEIC and HEIF photos.
 
 Run the [installer](scripts/install-ophanim-av.sh) as a regular user. It uses `sudo` for Fedora packages and creates a Python 3.13 environment, command launchers and a desktop entry. It downloads dependencies and speaker, sound and translation models. The installer rewrites `~/.config/ophanim-av/config.env` and stops the indexing service and timer. Save existing configuration changes before reinstalling.
 
@@ -209,7 +244,7 @@ A plain `ophanim-index` run also reconciles missing videos. Bulk analysis additi
 
 ## Privacy and storage
 
-OphanimAV processes media locally. The SQLite catalog associates bookmarks, speaker decisions and voice features with the recording's path, size and modification time. Moving or changing the source can separate it from its review. Protect the library along with the original files.
+OphanimAV processes media locally. Cloud imports use your existing sync client, browser or rclone setup. OphanimAV does not ask for provider passwords or upload media or analysis. The SQLite catalog associates bookmarks, speaker decisions and voice features with the recording's path, size and modification time. Moving or changing the source can separate it from its review. Protect the library along with the original files.
 
 Model downloads, sign-in, remote account checks and model searches use the network. Local speaker review requires no account. Optional background pyannote diarization uses Hugging Face authentication. `ophanim-models status` checks local credentials. `ophanim-models whoami` and `ophanim-models search whisper` contact the Hub.
 

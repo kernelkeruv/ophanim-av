@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
 
 
 from catalog_schema import IMAGE_EXTENSIONS, LIBRARY_EXTENSIONS, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS, init_db, init_review
+from cloud_import import CloudImportDialog
 from file_actions import copy_paths, file_menu
 from review_bookmarks import (BookmarkDialog, BookmarkTimeline, delete_bookmark,
                               load_bookmarks, save_bookmark, source_key)
@@ -52,7 +53,8 @@ from review_timeline import DetectionBands, LANES, lane_for
 from review_video import ReviewVideo
 from review_captions import CaptionControls
 from subtitle_files import Output, SubtitleFiles, file_actions as output_actions, open_local
-from review_languages import LanguageDialog, LanguageOptions, index_launcher
+from review_lab import upload_selection
+from review_languages import LanguageDialog, LanguageOptions, index_command
 from speech_languages import language_metadata
 from review_speakers import confirm_speakers
 from speaker_review import load_review
@@ -93,9 +95,10 @@ class PhotoView(QWidget):
         self.setMinimumSize(160, 120)
 
     def load(self, path):
-        from PIL import Image, ImageOps
+        from PIL import ImageOps
         from PIL.ImageQt import ImageQt
-        with Image.open(path) as image:
+        from image_fingerprint import open_photo
+        with open_photo(path) as image:
             image.thumbnail((2048, 2048))
             oriented = ImageOps.exif_transpose(image).convert("RGBA")
             self.picture = QPixmap.fromImage(ImageQt(oriented))
@@ -369,6 +372,11 @@ class OphanimAVPlayer(QMainWindow):
 
     def _build_ui(self) -> None:
         menu = self.menuBar().addMenu("File")
+        self.cloud_action = menu.addAction("Import cloud media…")
+        self.cloud_action.triggered.connect(self._cloud_import)
+        self.lab_action = menu.addAction("Upload selection to lab…")
+        self.lab_action.triggered.connect(lambda: upload_selection(self, self._selected()))
+        menu.addSeparator()
         self.index_action = menu.addAction("Index one recording…")
         self.index_action.triggered.connect(self._choose_index_file)
         self.index_selected = menu.addAction("Index selected recording")
@@ -417,11 +425,15 @@ class OphanimAVPlayer(QMainWindow):
         self.add_folder_button = QPushButton("Add folder…")
         self.add_folder_button.clicked.connect(self._add_folder)
         intake_row.addWidget(self.add_folder_button)
+        self.cloud_button = QPushButton("Cloud import…")
+        self.cloud_button.setToolTip("Import from Google Drive, Google Photos, iCloud or another provider")
+        self.cloud_button.clicked.connect(self.cloud_action.trigger)
+        intake_row.addWidget(self.cloud_button)
         self.organize_button = QPushButton("Organize selection…")
         self.organize_button.clicked.connect(self._organize)
         intake_row.addWidget(self.organize_button)
         left_layout.addLayout(intake_row)
-        self.drop_hint = QLabel("Drop files or folders here to catalog or analyze")
+        self.drop_hint = QLabel("Drop media, folders or ZIP exports here")
         self.drop_hint.setObjectName("dropHint")
         self.drop_hint.setAlignment(Qt.AlignCenter)
         left_layout.addWidget(self.drop_hint)
@@ -1358,6 +1370,7 @@ class OphanimAVPlayer(QMainWindow):
                          label_actions=lambda submenu: self._label_actions(submenu, records),
                          analyze=lambda: self._drop_options([Path(r.path) for r in records], timeline=True),
                          open_file=lambda: self._open_record(row))
+        menu.addAction("Upload selection to lab…").triggered.connect(lambda: upload_selection(self, records))
         if len(records) == 1 and row.kind in ("Audio", "Video"):
             files = menu.addMenu("Subtitle and transcript files")
             files.aboutToShow.connect(lambda: self._subtitle_menu(files, row=row))
@@ -1483,6 +1496,7 @@ class OphanimAVPlayer(QMainWindow):
         self.external_vlc_button.setEnabled(self.current_path is not None)
         self.load_preview_button.setEnabled(self._preview_ready())
         self.organize_button.setEnabled(bool(selection))
+        self.lab_action.setEnabled(bool(selection))
         self.play_selected.setEnabled(single)
         self.play_button.setEnabled(single or self.current_path is not None)
         self._update_play_caption()
@@ -1597,8 +1611,31 @@ class OphanimAVPlayer(QMainWindow):
         if kind == QEvent.Drop:
             paths = list(dict.fromkeys(Path(url.toLocalFile()) for url in urls))
             # Return control to the file manager before opening our choice dialog.
-            QTimer.singleShot(0, lambda: self._drop_options(paths))
+            if any(p.suffix.lower() == ".zip" for p in paths):
+                QTimer.singleShot(0, lambda: self._cloud_import(paths=paths))
+            else:
+                QTimer.singleShot(0, lambda: self._drop_options(paths))
         return True
+
+    def _cloud_import(self, *, paths=None):
+        dialog = CloudImportDialog(self, self.db_path, can_analyze=self.speech_job is None)
+        if paths:
+            takeout = any(p.name.lower().startswith("takeout-") for p in paths)
+            dialog.provider.setCurrentText("Google Photos" if takeout else "Other")
+            dialog.scan(paths)
+        try:
+            if dialog.exec() != QDialog.Accepted:
+                return
+            result = dialog.result_data
+            self._refresh_catalog(force=True)
+            action = "Import stopped" if result.stopped else "Cloud import"
+            self.intake_status.setText(f"{action} · Added {result.added:,} · Already listed "
+                                       f"{len(result.paths) - result.added:,} · Errors {len(result.errors):,}")
+            if dialog.analyze and not result.stopped:
+                self._drop_options(result.paths, timeline=True)
+        finally:
+            dialog.shutdown()
+            dialog.deleteLater()
 
     def _drop_options(self, paths, *, timeline=False):
         if self.speech_job is not None:
@@ -1742,7 +1779,7 @@ class OphanimAVPlayer(QMainWindow):
         self._start_index_job(arguments, f"Transcribing on CPU · {path.name}", speech_path=path)
 
     def _start_index_job(self, arguments, message, paths=None, *, speech_path=None):
-        launcher = index_launcher()
+        command = index_command()
         try:
             self.speech_log = tempfile.TemporaryFile()
             with tempfile.TemporaryFile() as inputs:
@@ -1750,7 +1787,7 @@ class OphanimAVPlayer(QMainWindow):
                     inputs.write(json.dumps([str(p) for p in paths]).encode())
                     inputs.seek(0)
                 self.speech_job = subprocess.Popen(
-                    [launcher, "--derived", str(self.derived_dir), *arguments],
+                    [*command, "--derived", str(self.derived_dir), *arguments],
                     stdin=inputs, stdout=self.speech_log, stderr=subprocess.STDOUT, start_new_session=True,
                 )
         except OSError as error:
@@ -1819,6 +1856,8 @@ class OphanimAVPlayer(QMainWindow):
     def _set_import_controls(self, enabled: bool) -> None:
         self.add_files_button.setEnabled(enabled)
         self.add_folder_button.setEnabled(enabled)
+        self.cloud_action.setEnabled(enabled)
+        self.cloud_button.setEnabled(enabled)
 
     def _start_import(self, selections):
         if self.import_worker is not None:

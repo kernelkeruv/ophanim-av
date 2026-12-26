@@ -1231,8 +1231,9 @@ def index_one(conn, source, derived, model, *, retry_empty=False, retry=False,
 def object_frames(source, stride):
     """Yield oriented photos or sampled video frames with presentation timestamps."""
     if source.suffix.lower() in IMAGE_EXTENSIONS:
-        from PIL import Image, ImageOps
-        with Image.open(source) as photo:
+        from PIL import ImageOps
+        from image_fingerprint import open_photo
+        with open_photo(source) as photo:
             yield 0.0, ImageOps.exif_transpose(photo).convert("RGB")
         return
     import av

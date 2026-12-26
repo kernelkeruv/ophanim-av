@@ -1,0 +1,65 @@
+name: ophanim-lab
+services:
+  lab:
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile
+      args:
+        LAB_UID: "${OPHANIM_LAB_UID:-10001}"
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      OPHANIM_LAB_ORIGIN: "https://${OPHANIM_LAB_DOMAIN:?Set your lab hostname}"
+      OPHANIM_LAB_PASSWORD_FILE: /run/secrets/lab_password
+      OPHANIM_LAB_REMOTES: "${OPHANIM_LAB_REMOTES:-}"
+    secrets:
+      - lab_password
+    volumes:
+      - library:/data
+      - scratch:/work
+      - sources:/sources
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          from http.client import HTTPConnection
+          connection = HTTPConnection("127.0.0.1", 3000, timeout=3)
+          connection.request("GET", "/api/state")
+          raise SystemExit(connection.getresponse().status != 401)
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      lab:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      OPHANIM_LAB_DOMAIN: "${OPHANIM_LAB_DOMAIN:?Set your lab hostname}"
+      OPHANIM_LAB_UPSTREAM: lab:3000
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+secrets:
+  lab_password:
+    file: "${OPHANIM_LAB_PASSWORD_FILE:?Set the absolute path to the lab password file}"
+
+volumes:
+  library:
+  scratch:
+  sources:
+  caddy_data:
+  caddy_config:

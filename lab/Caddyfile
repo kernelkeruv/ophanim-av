@@ -1,0 +1,11 @@
+{$OPHANIM_LAB_DOMAIN} {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	# One 2 GiB upload plus multipart framing.
+	request_body {
+		max_size 2147549184
+	}
+	reverse_proxy {$OPHANIM_LAB_UPSTREAM:127.0.0.1:3000}
+}
