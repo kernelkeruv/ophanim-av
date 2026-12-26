@@ -17,7 +17,7 @@ root = Path(sys.argv[1])
 blocked_extensions = {
     ".aac", ".aax", ".avi", ".db", ".engine", ".flac", ".jsonl",
     ".m2ts", ".m4a", ".m4v", ".mkv", ".mov", ".mp3", ".mp4", ".mts",
-    ".ogg", ".onnx", ".opus", ".pt", ".pth", ".safetensors", ".sqlite",
+    ".heic", ".heif", ".ogg", ".onnx", ".opus", ".pt", ".pth", ".safetensors", ".sqlite",
     ".sqlite3", ".srt", ".ts", ".vtt", ".wav", ".webm", ".wma",
 }
 
@@ -98,7 +98,7 @@ for path in sorted(root.rglob("*")):
     if relative_text == "scripts/privacy-check.sh":
         continue
 
-    if path.name in blocked_names or path.suffix.lower() in blocked_extensions:
+    if "cloud-media" in relative.parts or path.name in blocked_names or path.suffix.lower() in blocked_extensions:
         problems.append(f"blocked evidence or model file: {relative_text}")
         continue
 

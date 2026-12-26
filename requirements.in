@@ -2,6 +2,7 @@ faster-whisper
 av
 ultralytics>=8.4.52,<9
 opencv-python
+pillow-heif>=1.0
 scenedetect
 transformers
 sentencepiece

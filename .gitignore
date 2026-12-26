@@ -17,7 +17,12 @@ hf_token
 *.pem
 *.key
 
-# Original audio and video
+# Cloud imports, original audio and video
+cloud-media/
+takeout-*.zip
+iCloud Photos*.zip
+*.heic
+*.heif
 *.aac
 *.aax
 *.avi

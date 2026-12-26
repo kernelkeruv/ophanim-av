@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import QLocale, QProcess, Qt
@@ -21,8 +22,12 @@ from PySide6.QtWidgets import (
 from speech_languages import TRANSLATION_CODES, WHISPER_CODES, mt_code, mt_ready
 
 
-def index_launcher():
-    return shutil.which("ophanim-index") or str(Path.home() / ".local/bin/ophanim-index")
+def index_command():
+    """Use the installed launcher or the adjacent indexer when running from source."""
+    launcher = shutil.which("ophanim-index") or str(Path.home() / ".local/bin/ophanim-index")
+    if Path(launcher).is_file() or getattr(sys, "frozen", False):
+        return [launcher]
+    return [sys.executable, str(Path(__file__).resolve().with_name("ophanim_av.py"))]
 
 
 def language_name(code):
@@ -134,7 +139,8 @@ class LanguageDialog(QDialog):
         self.job = QProcess(self)
         self.job.finished.connect(self._detected)
         self.job.errorOccurred.connect(self._failed)
-        self.job.start(index_launcher(), ["--file", str(path), "--derived", str(derived), "--detect-language"])
+        program, *prefix = index_command()
+        self.job.start(program, [*prefix, "--file", str(path), "--derived", str(derived), "--detect-language"])
         self._update()
 
     def _failed(self, *_):

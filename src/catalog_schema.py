@@ -2,9 +2,11 @@
 import sqlite3
 from pathlib import Path
 
+from image_fingerprint import HEIF_EXTENSIONS
+
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".webm", ".mts", ".m2ts", ".ts", ".mpg", ".mpeg", ".ogv"}
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".aax", ".aif", ".aiff", ".amr"}
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"} | HEIF_EXTENSIONS
 MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 LIBRARY_EXTENSIONS = MEDIA_EXTENSIONS | IMAGE_EXTENSIONS
 

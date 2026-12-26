@@ -77,7 +77,7 @@ fi
     faster-whisper av \
     nvidia-cublas-cu12 nvidia-cudnn-cu12 \
     ultralytics \
-    opencv-python-headless numpy \
+    opencv-python-headless numpy 'pillow-heif>=1.0' \
     'scenedetect[opencv]' \
     transformers sentencepiece accelerate \
     python-vlc PySide6 \
@@ -88,7 +88,7 @@ fi
 "$VENV_DIR/bin/yolo" settings analytics=False >/dev/null 2>&1 || true
 
 printf '[5/9] Writing the indexer and VLC review player...\n'
-for module in apple_media_review apple_profile_review catalog_prune catalog_schema file_actions image_fingerprint ophanim_av player review_bookmarks review_captions review_languages review_library review_speakers review_theme review_timeline review_video sound_events speaker_diarization speaker_matching speaker_review speech_languages studio_inspectors subtitle_files video_editor video_edits yolo_auto; do
+for module in apple_media_review apple_profile_review catalog_prune catalog_schema cloud_exports cloud_import cloud_media cloud_remote file_actions image_fingerprint ophanim_av player review_bookmarks review_captions review_languages review_library review_speakers review_theme review_timeline review_video sound_events speaker_diarization speaker_matching speaker_review speech_languages studio_inspectors subtitle_files video_editor video_edits yolo_auto; do
     install -m 600 "$ROOT/src/$module.py" "$APP_DIR/$module.py"
 done
 if ! "$VENV_DIR/bin/python" "$APP_DIR/sound_events.py" --install-model; then
