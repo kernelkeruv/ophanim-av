@@ -14,6 +14,9 @@ services:
     environment:
       OPHANIM_LAB_ORIGIN: "https://${OPHANIM_LAB_DOMAIN:?Set your lab hostname}"
       OPHANIM_LAB_PASSWORD_FILE: /run/secrets/lab_password
+      OPHANIM_LAB_MODEL_DIR: /sources/model-keys
+      OPHANIM_LAB_PHOTOS_TOKEN_FILE: /sources/photos.oauth
+      OPHANIM_LAB_STORAGE_ROOTS: "${OPHANIM_LAB_STORAGE_ROOTS:-}"
       OPHANIM_LAB_REMOTES: "${OPHANIM_LAB_REMOTES:-}"
     secrets:
       - lab_password

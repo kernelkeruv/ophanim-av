@@ -5,6 +5,14 @@ lab/**
 !lab/requirements.txt
 !lab/DEPLOY.md
 !lab/server.py
+!lab/device.py
+!lab/providers.py
+!lab/model_review.py
+!lab/photos.py
+!lab/storage.py
+!lab/PROVIDERS.md
+!lab/GOOGLE_PHOTOS.md
+!lab/STORAGE.md
 !lab/demo.py
 !lab/analysis.py
 !lab/sources.py

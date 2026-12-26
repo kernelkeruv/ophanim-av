@@ -1,3 +1,4 @@
+import {connections} from './connections.js'
 import {$,$$,icon,tool,kindIcon,stageNames,fmtSize,clock,esc,date,stamp,bars,api,notify,copy} from './ui.js'
 import {showPlayer,position,seek,control,markers,pause,release} from './player.js'
 
@@ -62,7 +63,7 @@ function workspace(){
 }
 function render(){
   release()
-  app.innerHTML=header()+'<div class="container">'+(view==='workspace'?workspace():view==='sources'?sources():activity())+'</div>'
+  app.innerHTML=header()+'<div class="container">'+(view==='workspace'?workspace():view==='sources'?integrations.page():activity())+'</div>'
   if(view==='workspace' && item){
     const input=$('.search input')
     input.value=query
@@ -96,7 +97,17 @@ function notes(){
   $('.notes-head').innerHTML=`<div class="tabs">
     <button data-pane="notes" class="${pane==='notes'?'active':''}">Notes <span class="count">${item.notes.length}</span></button>
     <button data-pane="events" class="${pane==='events'?'active':''}">Detections <span class="count">${item.events.length}</span></button>
-    </div><button class="add" data-act="note">${icon('Plus',16)}Add note</button>`
+    <button data-pane="reviews" class="${pane==='reviews'?'active':''}">AI review <span class="count">${item.reviews.length}</span></button>
+    </div>${pane==='reviews'?`<button class="add" data-act="review">${icon('Plus',16)}New review</button>`:
+      `<button class="add" data-act="note">${icon('Plus',16)}Add note</button>`}`
+  if(pane==='reviews'){
+    $('.notes-list').innerHTML=item.reviews.map(r=>`<button class="review-result" data-review-id="${r.id}">
+      ${esc(state.models.catalog[r.provider]?.name||r.provider)} · ${esc(r.model)} · ${clock(r.time,true)}
+      <span class="clip">${esc(r.answer||r.error||'Awaiting response…')}</span></button>`).join('')||
+      '<div class="small-empty">Preview a question and the material you choose before sending.</div>'
+    markers(item)
+    return
+  }
   $('.notes-list').innerHTML=rows.map(n=>`<div class="note">
     ${item.kind==='image'?icon(n.text?'StickyNote':'ScanLine',16):
       `<button class="timestamp" data-seek="${n.time}" title="Jump to ${clock(n.time,true)}">${clock(n.time,true)}</button>`}
@@ -162,28 +173,6 @@ function activity(){
       ${a.evidence_id?`<button data-file="${a.evidence_id}" class="clip">${esc(a.detail)}</button>`:`<span class="muted">${esc(a.detail)}</span>`}</div>`).join('')}
     </main>`
 }
-function sources() {
-  const row=(ic,name,sub,button)=>`<div class="source-row row"><div class="tile">${icon(ic,21)}</div>
-    <div class="grow"><h3>${esc(name)}</h3><p>${esc(sub)}</p></div>${button}</div>`
-  return `<div class="casebar between"><h1>Sources & devices</h1>
-    <button class="btn primary" data-act="pair">${icon('Plus',16)}Pair device</button></div>
-  <main class="sourcegrid">
-  <section class="card wide"><div class="between panel-head"><h2>Cloud sources</h2>
-    <button class="text-btn" data-act="setup">${icon('Settings2',16)}Setup guide</button></div>
-    <p class="intro">Read media from storage folders enabled on your lab server. Only selected files are copied into the case.</p>
-    ${state.remotes.map((alias,i)=>row('Cloud',alias,alias==='Demo storage'?'Sample folder on the lab server':'Configured folder',
-       `<button class="btn" data-remote="${i}">Browse${icon('ChevronRight',15)}</button>`)).join('')}
-    ${row('CloudUpload','Browser upload','Select files on this computer or phone.',current()?addButton:createButton)}
-    ${row('FolderOpen','Drive, iCloud & photo libraries','Connect storage or use your device’s file picker.','<button class="btn" data-act="setup">How to connect</button>')}
-  </section>
-  <section class="card wide"><div class="between panel-head"><h2>Processing devices</h2><button class="icon" data-act="refresh" aria-label="Refresh devices">${icon('RefreshCw',16)}</button></div>
-    <p class="intro">Analysis runs on the cloud server by default. Pair a trusted OphanimAV computer to send recordings or run selected jobs.</p>
-    ${row('Server','Cloud Lab','Default processing location','<span class="pill ok">Online</span>')}
-    ${state.devices.map(d=>row('Laptop',d.name,d.last_seen?'Last seen '+stamp(d.last_seen):'Waiting for device',
-      `<button class="btn" data-revoke="${d.id}">Revoke</button>`)).join('')}
-    <button class="text-btn connect" data-act="pair">${icon('Link2',17)}Pair an OphanimAV device</button>
-  </section></main>`
-}
 function signedOut(){
   refreshVersion++
   modal.close()
@@ -214,7 +203,7 @@ async function refresh({caseId=state?.case_id, pick=selectedId, soft=false}={}){
       render()
     }else{
       $('.online').innerHTML='<i class="dot"></i><span>Lab online</span>'
-      if(view==='sources' && JSON.stringify(old.devices)!==JSON.stringify(next.devices))render()
+      if(view==='sources' && ['devices','remotes','models','photos'].some(k=>JSON.stringify(old[k])!==JSON.stringify(next[k])))render()
       if(view==='workspace'){
         if(JSON.stringify(old.evidence)!==JSON.stringify(next.evidence))library()
         if(JSON.stringify(prev)!==JSON.stringify(item)||old.audit.length!==state.audit.length){
@@ -243,7 +232,7 @@ function show(title,content,submit='',callback=null) {
   const form=$('#action')
   form.onsubmit=async e=>{
     e.preventDefault()
-    if(!callback || submitting)return
+    if(!callback || !submit || submitting)return
     const confirm=$('#confirm')
     const label=confirm.textContent
     try{
@@ -282,7 +271,8 @@ function uploadDialog(files=[]){
       <input type="file" multiple accept="audio/*,image/*,video/*,.heic,.heif,.mov,.mkv,.m4a" id="files" aria-label="Select evidence files">
     </label><div id="chosen"></div>
     ${option('cloud','Cloud','Browse cloud storage','Transfer directly from configured sources')}
-    ${option('devices','MonitorSmartphone','OphanimAV devices','Send media from a paired workstation')}`,
+    ${option('photos','Images','Google Photos','Select items or browse a Takeout export')}
+    ${option('devices','MonitorSmartphone','Sources & devices','Manage storage, models and paired workers')}`,
     'Upload files',async()=>batch([...files],false))
   const update=()=>{
     $('#chosen').innerHTML=[...files].map(file=>`<div class="between small"><span class="clip">${esc(file.name)}</span><span>${fmtSize(file.size)}</span></div>`).join('')
@@ -292,25 +282,26 @@ function uploadDialog(files=[]){
   $('#zone').ondrop=e=>{e.preventDefault();e.stopPropagation();files=[...e.dataTransfer.files];update()}
   update()
 }
-async function batch(files,remote){
+async function batch(files,remote,picker){
   if(!files.length)throw Error('Select at least one file.')
   const base=currentCase()
   let first,duplicates=0, imported=0
   const failures=[]
   $('.dialog-body').innerHTML='<p id="step"></p><progress></progress>'
   for(const [i,file] of files.entries()){
-    const data=remote?{alias:remote,path:file,import_archive:file.toLowerCase().endsWith('.zip')}:new FormData()
-    if(!remote)data.append('file',file)
-    $('#step').textContent='Importing '+(i+1)+' of '+files.length+' · '+(remote?file:file.name)
+    const data=picker?{session:picker,file}:remote?{alias:remote,path:file,import_archive:file.toLowerCase().endsWith('.zip')}:new FormData()
+    if(!remote && !picker)data.append('file',file)
+    const filename=picker?'Google Photos item '+(i+1):remote?file:file.name
+    $('#step').textContent='Importing '+(i+1)+' of '+files.length+' · '+filename
     try{
-      const result=await api(base+(remote?'/remote':'/evidence'),data)
+      const result=await api(base+(picker?'/photos':remote?'/remote':'/evidence'),data)
       first ||= result.id
       if(data.import_archive){
         imported+=result.added
         duplicates+=result.duplicates
         if(result.failed)failures.push(file+' — '+result.failed+' archive entries failed')
       }else if(result.duplicate)duplicates++;else imported++
-    }catch(err){failures.push((remote?file:file.name)+' — '+err.message)}
+    }catch(err){failures.push(filename+' — '+err.message)}
     if(!modal.open)return
   }
   kind='all';query='';pane='notes';view='workspace'
@@ -368,6 +359,7 @@ function analyze(){
   ].filter(([id])=>id==='inspect'||(id==='context'?item.kind==='video':id==='speech'?item.kind!=='image':item.kind!=='audio'))
   const eid=filePath()
   show('Run analysis',`<p>${esc(item.name)}</p>
+    ${option('review','MessageSquareText','AI review','Ask a model about this file or preview the request locally')}
     <label>Process on<select name="device"><option value="">Cloud Lab · Server</option>
     ${state.devices.map(d=>`<option value="${d.id}">${esc(d.name)} · Paired device</option>`).join('')}</select></label>
     <div id="transfer" hidden>${hint('This gives the paired computer access to a copy of the original for processing. Start the worker on that computer.')}</div>
@@ -422,13 +414,18 @@ function pair(){
       return false
     })
 }
+const integrations=connections({
+  get:()=>({state,item,current:current(),createButton,addButton}),
+  show,option,hint,codeBlock,refresh,batch,activate:next=>{pane=next;notes();$('.notes-list').scrollTop=0}
+})
 const actions={
+  ...integrations.actions,
   close:()=>modal.close(),
   cases:chooseCase,
   create:()=>show('New case',`<label>Case name<input required maxlength="140" name="title" placeholder="Case name"></label>
     <label>Reference (optional)<input name="reference" maxlength="80" placeholder="Case number"></label>`,'Create case',
      async data=>openCase((await api('cases',Object.fromEntries(data))).id)),
-  add:()=>uploadDialog(),cloud:()=>cloud(),analyze,fileOptions,share,pair,
+  add:()=>current()?uploadDialog():actions.create(),cloud:()=>cloud(),analyze,fileOptions,share,pair,
   refresh:()=>refresh(),
   devices:()=>{modal.close();view='sources';render()},
   copyHash:()=>copy(item.sha256),
@@ -468,7 +465,7 @@ const actions={
       })
   },
   export:()=>show('Export case',`<p>${esc(current().title)} · ${state.evidence.length} files</p>
-      <p>Includes recorded SHA-256 hashes, file metadata, source labels, analysis, notes and case activity. Original media stays in the lab.</p>
+      <p>Includes recorded SHA-256 hashes, file metadata, source labels, analysis, notes, AI requests and responses, and case activity. Original media stays in the lab.</p>
       <a class="btn primary" href="/api/${currentCase()}/manifest" download>${icon('FileJson',17)}Download JSON manifest</a>
       <button type="button" data-act="print" class="btn">${icon('FileText',17)}Print report / Save PDF</button>
       ${hint('Exports may contain private information. Check all automated findings before legal use.')}`),
@@ -477,7 +474,8 @@ const actions={
     <p>On your lab server, authorize a compatible rclone remote outside the browser. Prefer read-only access. Enable only the intended folder in OPHANIM_LAB_REMOTES and restart the server.</p>
     ${codeBlock('{"Review folder":"drive:Cases/Intake"}')}
     <p>See lab/DEPLOY.md for setup. Configured folders appear under Sources & devices. The server copies selected items directly.</p>
-    <h3>Google Photos and iCloud Photos</h3><p>Send a Google Takeout export to a connected Drive folder. Browse that folder and select the ZIP to import its media on the server. You can also use exported iCloud originals in a connected folder, or select photos in your phone’s browser.</p>
+    <h3>Google Photos and iCloud Photos</h3><p>Use the Google Photos Picker or browse a Takeout ZIP in Drive. For iCloud Photos, configure a supported read-only album through rclone or choose exported originals.</p>
+    ${option('storage','Cloud','Manage storage folders')}${option('photos','Images','Google Photos Picker')}
     ${state.preview?hint('Demo storage uses a sample directory. No personal cloud accounts are connected to this preview.'):''}
     ${guide}`),
   help:()=>show('Cloud Lab guide',`<h3>Review a case</h3><p>Use the folder menu to create or switch cases. Add evidence from a browser, an enabled storage folder or a paired OphanimAV computer.</p>
@@ -508,6 +506,8 @@ function printReport(){
       <dl>${Object.entries(f.metadata).filter(([k])=>k!=='waveform').map(([k,v])=>text(k,v)).join('')}</dl>
       ${sourceDetails(f)}
       <h3>Review notes</h3>${f.notes.map(n=>`<p>${clock(n.time,true)} · ${esc(n.text)} (${stamp(n.created)})</p>`).join('')||'None'}
+      ${f.reviews.length?'<h3>AI responses · verify independently</h3>'+f.reviews.map(r=>
+        `<p>${esc(r.provider)} · ${esc(r.model)} · ${stamp(r.created)} · ${clock(r.time,true)}</p><p>${esc(r.answer||r.error||'Pending')}</p>`).join(''):''}
       <h3>Automated findings</h3>${f.events.map(n=>`<p>${clock(n.time,true)} · ${esc(n.label)} · ${esc(n.detail)}</p>`).join('')||'None'}</section>`).join('')}
       <h2>Case activity</h2>${state.audit.filter(a=>a.evidence_id||a.action==='Case created').map(a=>`<p>${stamp(a.created)} · ${esc(a.action)} · ${esc(a.detail)}</p>`).join('')}`
   document.body.append(report)
@@ -534,11 +534,15 @@ async function click(e){
     if(item.shared_with.includes(d.share))await api(endpoint+'/'+d.share,null,'DELETE')
     else await api(endpoint,{device_id:d.share})
     await refresh({soft:true});share()
-  }else if(d.act==='copy')await copy($('code',el.parentElement).textContent)
+  }else if(d.reviewId||d.removeModel||d.removeFolder)await integrations.handle(d)
+  else if(d.act==='copy')await copy($('code',el.parentElement).textContent)
   else if(Object.hasOwn(actions,d.act))await actions[d.act]()
   else if(d.act)await control(d.act)
 }
-document.addEventListener('click',e=>click(e).catch(err=>notify(err.message,true)))
+document.addEventListener('click',e=>click(e).catch(err=>{
+  if(modal.open && $('#error'))$('#error').textContent=err.message
+  else notify(err.message,true)
+}))
 modal.oncancel=e=>{if(submitting)e.preventDefault()}
 modal.onclose=()=>{if(!modal.open)modal.innerHTML=''}
 modal.onclick=e=>{
