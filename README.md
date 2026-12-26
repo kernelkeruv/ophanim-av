@@ -1,5 +1,7 @@
 # OphanimAV Reviewer
 
+**[Ophanim AV Cloud Lab](lab/README.md)** brings case review to a web browser. Run analysis on a private server, bring media in directly from connected storage, and pair the desktop player to upload originals or process selected jobs. [Hosting instructions](lab/DEPLOY.md) cover HTTPS, storage, backups and device access.
+
 OphanimAV is a desktop player for reviewing recordings on your own computer. Find a spoken phrase, compare a translation, check who spoke, or step through video one frame at a time. Mark the moments you want to revisit. Captions, review decisions and analysis stay separate from the source media.
 
 <img width="1600" height="900" alt="image" src="https://github.com/user-attachments/assets/7ae0bb96-e5f6-4ec6-8c31-77114bea4508" />

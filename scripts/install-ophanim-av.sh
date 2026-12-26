@@ -88,8 +88,12 @@ fi
 "$VENV_DIR/bin/yolo" settings analytics=False >/dev/null 2>&1 || true
 
 printf '[5/9] Writing the indexer and VLC review player...\n'
-for module in apple_media_review apple_profile_review catalog_prune catalog_schema cloud_exports cloud_import cloud_media cloud_remote file_actions image_fingerprint ophanim_av player review_bookmarks review_captions review_languages review_library review_speakers review_theme review_timeline review_video sound_events speaker_diarization speaker_matching speaker_review speech_languages studio_inspectors subtitle_files video_editor video_edits yolo_auto; do
+for module in apple_media_review apple_profile_review catalog_prune catalog_schema cloud_exports cloud_import cloud_media cloud_remote file_actions image_fingerprint ophanim_av player review_bookmarks review_captions review_lab review_languages review_library review_speakers review_theme review_timeline review_video sound_events speaker_diarization speaker_matching speaker_review speech_languages studio_inspectors subtitle_files video_editor video_edits yolo_auto; do
     install -m 600 "$ROOT/src/$module.py" "$APP_DIR/$module.py"
+done
+install -d -m 700 "$APP_DIR/lab"
+for module in analysis device store; do
+    install -m 600 "$ROOT/lab/$module.py" "$APP_DIR/lab/$module.py"
 done
 if ! "$VENV_DIR/bin/python" "$APP_DIR/sound_events.py" --install-model; then
     printf 'Sound model unavailable. Retry with "%s/bin/python" "%s/sound_events.py" --install-model\n' "$VENV_DIR" "$APP_DIR" >&2
@@ -165,6 +169,19 @@ export OPHANIM_AV_DERIVED
 export QT_QPA_PLATFORM="\${QT_QPA_PLATFORM:-xcb}"
 exec "$VENV_DIR/bin/python" "$APP_DIR/player.py" "\$@"
 EOF_PLAYER
+
+cat > "$BIN_DIR/ophanim-device" <<EOF_DEVICE
+#!/usr/bin/env bash
+set -Eeuo pipefail
+if [[ "\${1:-}" == work ]]; then
+    source "$APP_DIR/runtime-env.sh"
+else
+    source "$CONFIG_DIR/config.env"
+    export OPHANIM_AV_DERIVED
+fi
+exec "$VENV_DIR/bin/python" "$APP_DIR/lab/device.py" "\$@"
+EOF_DEVICE
+chmod 700 "$BIN_DIR/ophanim-device"
 
 cat > "$BIN_DIR/ophanim-status" <<EOF_STATUS
 #!/usr/bin/env bash
@@ -283,6 +300,7 @@ Installed commands:
   ophanim-log          Follow indexing output
   ophanim-index        Run or resume indexing manually
   ophanim-player       Open the indexed VLC review player
+  ophanim-device       Pair with a lab, transfer selected media or run assigned work
 
 Source:
   $SOURCE_DIR

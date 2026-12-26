@@ -8,6 +8,7 @@ ROOT="$(realpath -e "$ROOT")"
 python3 - "$ROOT" <<'PY_PRIVACY'
 from __future__ import annotations
 
+import hashlib
 import re
 import sys
 from pathlib import Path
@@ -23,6 +24,8 @@ blocked_extensions = {
 
 blocked_names = {
     "catalog.sqlite3",
+    "lab-device.json",
+    "rclone.conf",
     "config.env",
     "hf_token",
     "intake-sources.json",
@@ -103,6 +106,14 @@ for path in sorted(root.rglob("*")):
         continue
 
     size = path.stat().st_size
+
+    if relative_text == "lab/static/inter.woff2":
+        # Only the bundled, OFL-licensed Inter Latin variable font.
+        if size != 46628 or hashlib.sha256(path.read_bytes()).hexdigest() != (
+            "a2e46a1e7f9840d0f73f82010cb9acc0dd4e625de19e29b5b0ecf7ad14d27750"
+        ):
+            problems.append("unexpected lab font binary")
+        continue
 
     if approved_binary(relative_text):
         if size > 4 * 1024 * 1024:

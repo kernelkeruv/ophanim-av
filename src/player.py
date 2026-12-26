@@ -53,6 +53,7 @@ from review_timeline import DetectionBands, LANES, lane_for
 from review_video import ReviewVideo
 from review_captions import CaptionControls
 from subtitle_files import Output, SubtitleFiles, file_actions as output_actions, open_local
+from review_lab import upload_selection
 from review_languages import LanguageDialog, LanguageOptions, index_command
 from speech_languages import language_metadata
 from review_speakers import confirm_speakers
@@ -373,6 +374,8 @@ class OphanimAVPlayer(QMainWindow):
         menu = self.menuBar().addMenu("File")
         self.cloud_action = menu.addAction("Import cloud media…")
         self.cloud_action.triggered.connect(self._cloud_import)
+        self.lab_action = menu.addAction("Upload selection to lab…")
+        self.lab_action.triggered.connect(lambda: upload_selection(self, self._selected()))
         menu.addSeparator()
         self.index_action = menu.addAction("Index one recording…")
         self.index_action.triggered.connect(self._choose_index_file)
@@ -1367,6 +1370,7 @@ class OphanimAVPlayer(QMainWindow):
                          label_actions=lambda submenu: self._label_actions(submenu, records),
                          analyze=lambda: self._drop_options([Path(r.path) for r in records], timeline=True),
                          open_file=lambda: self._open_record(row))
+        menu.addAction("Upload selection to lab…").triggered.connect(lambda: upload_selection(self, records))
         if len(records) == 1 and row.kind in ("Audio", "Video"):
             files = menu.addMenu("Subtitle and transcript files")
             files.aboutToShow.connect(lambda: self._subtitle_menu(files, row=row))
@@ -1492,6 +1496,7 @@ class OphanimAVPlayer(QMainWindow):
         self.external_vlc_button.setEnabled(self.current_path is not None)
         self.load_preview_button.setEnabled(self._preview_ready())
         self.organize_button.setEnabled(bool(selection))
+        self.lab_action.setEnabled(bool(selection))
         self.play_selected.setEnabled(single)
         self.play_button.setEnabled(single or self.current_path is not None)
         self._update_play_caption()

@@ -2,7 +2,9 @@
 
 Do not submit audio, video, transcripts, captions, screenshots containing private evidence, database files, model caches, tokens, credentials, hostnames, serial numbers or personal filesystem paths.
 
-Run the following command before every commit and push:
+Keep the Lab data directory, rclone configuration, provider credentials, device tokens and exported case reports outside the repository. Use the [hosting guide](lab/DEPLOY.md) to isolate the service. The preview option bypasses application login and requires a separate authenticated owner-only gateway. Never use it for standalone hosting.
+
+Run the following command before every commit and push.
 
 ```bash
 bash scripts/privacy-check.sh

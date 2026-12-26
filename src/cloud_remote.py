@@ -90,7 +90,8 @@ def _mtime_ns(value):
     return None
 
 
-def remote_media(remote: str, path: str, cancelled: Callable[[], bool]) -> Iterator[MediaItem]:
+def remote_media(remote: str, path: str, cancelled: Callable[[], bool], *,
+                 include_archives: bool = False) -> Iterator[MediaItem]:
     """Scan a file or folder, deferring each transfer until the user confirms the import."""
     if cancelled():
         raise ImportCancelled
@@ -107,6 +108,7 @@ def remote_media(remote: str, path: str, cancelled: Callable[[], bool]) -> Itera
     rows = _listing(cancelled, target, "--recursive", "--files-only") if folder else [info]
     if not isinstance(rows, list):
         raise OSError("rclone returned an invalid folder listing.")
+    extensions = LIBRARY_EXTENSIONS | {".zip"} if include_archives else LIBRARY_EXTENSIONS
     seen = set()
     for row in rows:
         if cancelled():
@@ -114,7 +116,7 @@ def remote_media(remote: str, path: str, cancelled: Callable[[], bool]) -> Itera
         if not isinstance(row, dict) or row.get("IsDir"):
             continue
         name, size = row.get("Path"), row.get("Size")
-        if not safe_export_path(name) or PurePosixPath(name).suffix.lower() not in LIBRARY_EXTENSIONS:
+        if not safe_export_path(name) or PurePosixPath(name).suffix.lower() not in extensions:
             continue
         if type(size) is not int or size < 0:
             raise OSError("A remote file has no known size. Download it first and choose local files.")
