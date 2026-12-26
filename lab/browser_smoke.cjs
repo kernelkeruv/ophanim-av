@@ -15,7 +15,7 @@ async function smoke() {
   let server, browser
   try {
     // Demo mode generates its own video and scopes rclone to this temporary intake.
-    const intake = join(root, 'sample', 'Intake')
+    const intake = join(root, 'data', 'sample', 'Intake')
     fs.mkdirSync(intake, {recursive:true})
     const generate = (src, output, ...args) => execFileSync('ffmpeg',
       ['-nostdin','-v','error','-f','lavfi','-i',src,'-threads','1',...args,output])
@@ -24,17 +24,24 @@ async function smoke() {
     generate('sine=frequency=440:duration=3', join(root,'tone.wav'))
     const env = Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^(RCLONE_|OPHANIM_LAB_)/i.test(k)))
     env.OPHANIM_LAB_PASSWORD = randomUUID()
+    env.OPHANIM_LAB_MODEL_DIR = join(root, 'keys')
     // Let the OS choose a free port and report it only after the socket is bound.
     server = spawn(env.PYTHON || 'python', ['-u','-c',`
 from pathlib import Path
 from sys import argv
 from zipfile import ZipFile
 root = Path(argv[1])
-with ZipFile(root / "sample/Intake/photos.zip", "w") as archive:
+with ZipFile(root / "data/sample/Intake/photos.zip", "w") as archive:
     archive.write(root / "frame.png", "Takeout/Photos/camera.png")
 from waitress import create_server
 from server import create_app, service_password
-app = create_app(Path(argv[1]), demo=True, password=service_password())
+import providers
+def sample_review(provider, model, resource, key, prompt, jpeg):
+    assert provider == 'openai' and model == 'test-model'
+    assert 'measurements' in prompt and jpeg.startswith(bytes([255,216]))
+    return 'Test response <em>plain text</em>'
+providers.review = sample_review
+app = create_app(root / "data", demo=True, password=service_password())
 http = create_server(app, host="127.0.0.1", port=0)
 print(http.effective_port)
 http.run()
@@ -82,6 +89,42 @@ http.run()
     await close()
 
     await click('[data-view=sources]')
+    await act('compute')
+    await page.selectOption('#host','3')
+    await page.getByText(/Apple Private Cloud Compute/).waitFor()
+    await close()
+    await act('addModel')
+    assert((await page.locator('[name=provider] option').count())>=11)
+    await page.selectOption('[name=provider]','azure')
+    assert(await page.locator('[name=resource]').isVisible())
+    await page.selectOption('[name=provider]','openai')
+    await page.fill('[name=model]','test-model')
+    const testKey=randomUUID()
+    await page.fill('[name=key]',testKey)
+    await confirm()
+    await waitModal()
+    await page.locator('[data-remove-model]').waitFor()
+    await click('[data-view=workspace]')
+    await click('[data-pane=reviews]')
+    await act('review')
+    await page.check('[name=image]')
+    await confirm()
+    await page.locator('.review-image').waitFor()
+    assert(await page.locator('.review-image').evaluate(img=>img.naturalWidth>0))
+    await confirm()
+    assert(await page.locator('[name=consent]').isVisible())
+    await page.check('[name=consent]')
+    await confirm()
+    await waitModal()
+    await click('[data-review-id]')
+    assert.equal(await page.locator('.review-response').innerText(),'Test response <em>plain text</em>')
+    assert.equal(await page.locator('.review-response em').count(),0)
+    await close()
+    await click('[data-view=sources]')
+    await click('[data-remove-model]')
+    await confirm()
+    await waitModal()
+    assert.equal(await page.locator('[data-remove-model]').count(),0)
     await act('pair')
     await page.fill('[name=name]','Test PC')
     await confirm()
@@ -106,6 +149,8 @@ http.run()
       return response.json()
     })
     assert(manifest.evidence[0].notes.some(n=>n.text===note))
+    assert.equal(manifest.evidence[0].reviews[0].model,'test-model')
+    assert(!JSON.stringify(manifest).includes(testKey))
     assert(manifest.jobs.some(job=>job.stage==='context'))
     await close()
 

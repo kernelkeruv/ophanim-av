@@ -16,7 +16,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 
 blocked_extensions = {
-    ".aac", ".aax", ".avi", ".db", ".engine", ".flac", ".jsonl",
+    ".model-key", ".aac", ".aax", ".avi", ".db", ".engine", ".flac", ".jsonl",
     ".m2ts", ".m4a", ".m4v", ".mkv", ".mov", ".mp3", ".mp4", ".mts",
     ".heic", ".heif", ".ogg", ".onnx", ".opus", ".pt", ".pth", ".safetensors", ".sqlite",
     ".sqlite3", ".srt", ".ts", ".vtt", ".wav", ".webm", ".wma",
@@ -25,6 +25,7 @@ blocked_extensions = {
 blocked_names = {
     "catalog.sqlite3",
     "lab-device.json",
+    "photos.oauth",
     "rclone.conf",
     "config.env",
     "hf_token",

@@ -36,31 +36,35 @@ def names() -> list[str]:
     return list(_sources())
 
 
-def _files(alias, path):
+def _fixed(alias):
     sources = _sources()
     if not isinstance(alias, str) or alias not in sources:
         raise ValueError("Choose an enabled cloud source.")
+    return sources[alias]
+
+
+def _files(alias, path, manager):
     if path != "" and not safe_export_path(path):
         raise ValueError("Choose a relative file or folder within the source.")
-    # Never send browser input to rclone, even for a single file. Only the
-    # administrator's fixed root and actual entries in its listing are trusted.
-    remote, folder = sources[alias]
+    # Only resolve actual entries beneath an approved source. The browser
+    # filter and selected file are never passed to rclone as command arguments.
+    remote, folder = manager.resolve(alias) if manager else _fixed(alias)
     for item in remote_media(remote, folder, lambda: False, include_archives=True):
         if 0 < item.size <= MAX_FILE:
             yield item
 
 
-def list_files(alias: str, path: str) -> list[dict]:
+def list_files(alias: str, path: str, manager=None) -> list[dict]:
     if isinstance(path, str) and path != "/":
         path = path.removesuffix("/")
-    matches = ({"path": item.relative, "size": item.size} for item in _files(alias, path)
+    matches = ({"path": item.relative, "size": item.size} for item in _files(alias, path, manager)
                if not path or item.relative == path or item.relative.startswith(path + "/"))
     return list(islice(matches, LIST_LIMIT))
 
 
-def fetch(alias: str, path: str) -> MediaItem:
+def fetch(alias: str, path: str, manager=None) -> MediaItem:
     match = None
-    for item in _files(alias, path):
+    for item in _files(alias, path, manager):
         # Consume the listing so the adapter can reject ambiguous duplicate names.
         if item.relative == path:
             match = item
