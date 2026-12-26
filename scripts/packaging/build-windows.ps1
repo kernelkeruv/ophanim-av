@@ -60,12 +60,12 @@ $wxs = @"
     <Feature Id="MainFeature" Title="OphanimAV" Level="1">
 $(($componentRefs -join "`n"))
     </Feature>
-    <Fragment>
-      <DirectoryRef Id="$installDirId">
-$(($componentXml -join "`n"))
-      </DirectoryRef>
-    </Fragment>
   </Package>
+  <Fragment>
+    <DirectoryRef Id="$installDirId">
+$(($componentXml -join "`n"))
+    </DirectoryRef>
+  </Fragment>
 </Wix>
 "@
 
