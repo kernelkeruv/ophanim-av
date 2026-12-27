@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
-    QSplitter,
+    QSlider, QSplitter,
     QSplitterHandle,
     QTextBrowser,
     QToolButton,
@@ -62,7 +62,7 @@ from speech_languages import language_metadata
 from review_speakers import confirm_speakers, edit_words
 from speaker_review import ReviewHistory, SpeakerReview, load_review
 from video_editor import VideoCanvas, VideoEditor
-from review_library import (GROUPS, HEADERS, STATUS_NAMES, CatalogReader, LibraryModel, add_label,
+from review_library import (GROUPS, HEADERS, STATUS_NAMES, CatalogReader, LibraryModel, Recording, add_label,
                             in_folder, saved_labels, sort_recordings)
 from studio_inspectors import INSPECTIONS, add_inspection_arguments, add_inspection_menu, run_requested_inspection, show_inspection
 
@@ -411,6 +411,7 @@ class OphanimAVPlayer(QMainWindow):
         self.pending_subtitles = None
         self.settings = QSettings("OphanimAV", "ReviewPlayer")
         self.fullscreen_state = None
+        self.suite_layout = None
         self.controls_timer = QTimer(self, singleShot=True, interval=2800)
         self.controls_timer.timeout.connect(self._hide_fullscreen_controls)
         self.derived_dir = db_path.parent
@@ -419,6 +420,7 @@ class OphanimAVPlayer(QMainWindow):
         self.conn = init_db(db_path) if not db_path.exists() else sqlite3.connect(db_path, timeout=5)
         init_review(self.conn)
         self.records = []
+        self.catalog_paths = set()
         self.review_map = None
         self.pending_map = False
         self.refresh_map = False
@@ -431,6 +433,8 @@ class OphanimAVPlayer(QMainWindow):
         self.conn.row_factory = sqlite3.Row
         self.current_media_id: int | None = None
         self.current_path: Path | None = None
+        self.play_queue: list[Path] = []
+        self.queue_index = -1
         self.current_work_dir: Path | None = None
         self.current_status = ""
         self.current_indexed_at = None
@@ -501,6 +505,13 @@ class OphanimAVPlayer(QMainWindow):
 
     def _build_ui(self) -> None:
         menu = self.menuBar().addMenu("File")
+        self.open_action = menu.addAction("Open media…")
+        self.open_action.setShortcut(QKeySequence.StandardKey.Open)
+        self.open_action.triggered.connect(lambda: self._pick_media(folder=False, playback=True))
+        self.addAction(self.open_action)
+        self.add_current = menu.addAction("Add playing file to library")
+        self.add_current.triggered.connect(lambda: self._start_import([str(self.current_path)]))
+        menu.addSeparator()
         self.map_action = menu.addAction("Review map…")
         self.map_action.setShortcut("Ctrl+Shift+M")
         self.map_action.triggered.connect(lambda: self._show_review_map())
@@ -685,6 +696,15 @@ class OphanimAVPlayer(QMainWindow):
         player_title = QLabel("Playback")
         player_title.setObjectName("paneTitle")
         player_header.addWidget(player_title)
+        self.player_view = QPushButton("Player view")
+        self.player_view.setToolTip("Toggle the library and review panels (F9)")
+        self.player_view.setCheckable(True)
+        self.player_view.toggled.connect(self._set_player_view)
+        player_header.addWidget(self.player_view)
+        self.open_more = QPushButton("Open media…")
+        self.open_more.clicked.connect(self.open_action.trigger)
+        self.open_more.hide()
+        player_header.addWidget(self.open_more)
         player_header.addStretch()
         self.header_widget = QWidget()
         self.header_widget.setLayout(player_header)
@@ -736,6 +756,7 @@ class OphanimAVPlayer(QMainWindow):
         self.editor = VideoEditor(self, self.video_frame, self.video_transport.media.activeVideoTrack)
         self.stage = QStackedWidget()
         self.stage.setObjectName("stage")
+        self.stage.setFocusPolicy(Qt.StrongFocus)
         idle = QWidget()
         idle.setObjectName("stageIdle")
         idle_layout = QVBoxLayout(idle)
@@ -743,13 +764,17 @@ class OphanimAVPlayer(QMainWindow):
         self.stage_icon = QLabel()
         self.stage_icon.setAlignment(Qt.AlignCenter)
         self.stage_icon.setPixmap(self.brand_icon.pixmap(80, 80))
-        self.stage_caption = QLabel("Select a recording to play")
+        self.stage_caption = QLabel("Drop media here to play, or select a library recording")
         self.stage_caption.setObjectName("stageCaption")
         self.stage_caption.setTextFormat(Qt.PlainText)
         self.stage_caption.setWordWrap(True)
         self.stage_caption.setAlignment(Qt.AlignCenter)
         idle_layout.addWidget(self.stage_icon)
         idle_layout.addWidget(self.stage_caption)
+        self.open_button = QPushButton("Open media…   Ctrl+O")
+        self.open_button.setObjectName("playSelected")
+        self.open_button.clicked.connect(self.open_action.trigger)
+        idle_layout.addWidget(self.open_button, 0, Qt.AlignHCenter)
         self.stage.addWidget(idle)
         self.stage.addWidget(self.video_frame)
         self.photo_view = PhotoView()
@@ -768,6 +793,23 @@ class OphanimAVPlayer(QMainWindow):
         panel_layout.setContentsMargins(0, 0, 0, 0)
         playback.addWidget(self.control_panel)
 
+        self.queue_bar = QWidget()
+        queue = QHBoxLayout(self.queue_bar)
+        queue.setContentsMargins(0, 0, 0, 0)
+        self.previous_button = QPushButton("Previous")
+        self.previous_button.clicked.connect(lambda: self._play_item(self.queue_index - 1))
+        self.next_button = QPushButton("Next")
+        self.next_button.clicked.connect(lambda: self._play_item(self.queue_index + 1))
+        self.queue_box = QComboBox()
+        self.queue_box.setAccessibleName("Now playing")
+        self.queue_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.queue_box.activated.connect(self._play_item)
+        queue.addWidget(self.previous_button)
+        queue.addWidget(self.queue_box, 1)
+        queue.addWidget(self.next_button)
+        self.queue_bar.hide()
+        panel_layout.addWidget(self.queue_bar)
+
         controls = QHBoxLayout()
         self.play_button = QPushButton("Play")
         self.play_button.setMinimumWidth(78)
@@ -777,6 +819,14 @@ class OphanimAVPlayer(QMainWindow):
         self.stop_button.setEnabled(False)
         self.stop_button.clicked.connect(self._stop_playback)
         controls.addWidget(self.stop_button)
+        self.edit_button = QToolButton()
+        self.edit_button.setText("↻ 90°")
+        self.edit_button.setToolTip("Rotate clockwise (Ctrl+R). Open the arrow for all video edits and export.")
+        self.edit_button.setPopupMode(QToolButton.MenuButtonPopup)
+        self.edit_button.setMenu(self.editor.menu)
+        self.edit_button.clicked.connect(lambda: self._rotate_video(1))
+        self.edit_button.hide()
+        controls.addWidget(self.edit_button)
         self.position = BookmarkTimeline(self)
         self.position.jump.connect(self._jump_bookmark)
         self.position.edit.connect(self._edit_bookmark)
@@ -808,6 +858,20 @@ class OphanimAVPlayer(QMainWindow):
         self.fit_button.hide()
         controls.addWidget(self.fit_button)
         controls.addStretch()
+        self.mute_button = QToolButton()
+        self.mute_button.setAccessibleName("Mute")
+        self.mute_button.setCheckable(True)
+        self.mute_button.setToolTip("Mute or restore sound (Ctrl+M)")
+        self.volume = QSlider(Qt.Horizontal)
+        self.volume.setAccessibleName("Playback volume")
+        self.volume.setRange(0, 100)
+        self.volume.setValue(100)
+        self.volume.setFixedWidth(80)
+        self.volume.valueChanged.connect(self._volume_changed)
+        self.mute_button.toggled.connect(self._apply_volume)
+        controls.addWidget(self.mute_button)
+        controls.addWidget(self.volume)
+        self._apply_volume()
         self.time_label = QLabel("00:00:00 / 00:00:00")
         controls.addWidget(self.time_label)
         self.rate = QComboBox()
@@ -1020,6 +1084,12 @@ class OphanimAVPlayer(QMainWindow):
             self.video_frame.setFocus()
 
     def _bind_shortcuts(self) -> None:
+        QShortcut(QKeySequence("F9"), self, activated=self.player_view.click)
+        QShortcut(QKeySequence("Ctrl+R"), self, activated=lambda: self._rotate_video(1))
+        QShortcut(QKeySequence("Ctrl+Shift+R"), self, activated=lambda: self._rotate_video(-1))
+        QShortcut(QKeySequence("Ctrl+M"), self, activated=self.mute_button.click)
+        QShortcut(QKeySequence("Alt+Right"), self, activated=self.next_button.click)
+        QShortcut(QKeySequence("Alt+Left"), self, activated=self.previous_button.click)
         QShortcut(QKeySequence("F11"), self, activated=self._toggle_fullscreen)
         QShortcut(QKeySequence("Esc"), self, activated=self._leave_fullscreen)
         QShortcut(QKeySequence("Ctrl+B"), self, activated=self._bookmark_frame)
@@ -1033,8 +1103,23 @@ class OphanimAVPlayer(QMainWindow):
 
     def _focus_transcript(self):
         self._leave_fullscreen()
+        self.player_view.setChecked(False)
         self.details.setCurrentIndex(0)
         self.transcript_search.setFocus(Qt.ShortcutFocusReason)
+
+    def _set_player_view(self, enabled):
+        self._leave_fullscreen()
+        if enabled:
+            self.suite_layout = (self.library_splitter.saveState(), self.review_splitter.saveState())
+        self.library_pane.setVisible(not enabled)
+        self.details.setVisible(not enabled)
+        self.open_more.setVisible(enabled)
+        self.player_view.setText("Show suite" if enabled else "Player view")
+        if not enabled and self.suite_layout:
+            self.library_splitter.restoreState(self.suite_layout[0])
+            self.review_splitter.restoreState(self.suite_layout[1])
+            self.suite_layout = None
+        self.stage.setFocus()
 
     def _toggle_fullscreen(self):
         if self.fullscreen_state is not None:
@@ -1061,9 +1146,10 @@ class OphanimAVPlayer(QMainWindow):
         self.fullscreen_state = None
         self.controls_timer.stop()
         self.setWindowState(state)
-        for widget in (self.library_pane, self.header_widget, self.playback_label, self.details,
-                       self.menuBar(), self.statusBar(), self.control_panel):
+        for widget in (self.header_widget, self.playback_label, self.menuBar(), self.statusBar(), self.control_panel):
             widget.show()
+        self.library_pane.setVisible(self.suite_layout is None)
+        self.details.setVisible(self.suite_layout is None)
         self.centralWidget().layout().setContentsMargins(12, 8, 12, 6)
         self.player_layout.setContentsMargins(14, 12, 14, 12)
         self.full_button.setText("Full screen")
@@ -1133,12 +1219,14 @@ class OphanimAVPlayer(QMainWindow):
             media.add_option(":no-video")
             self.audio_player.set_media(media)
             media.release()
+            self.stage.setFocus()
         else:
             self.player = self.video_transport
             self.video_transport.open(path)
             self.video_frame.setFocus()
         self._reset_captions()
         self._set_rate()
+        self._apply_volume()
         self.player.play()
 
     def _set_review_source(self, *, video=False, audio=False):
@@ -1231,9 +1319,16 @@ class OphanimAVPlayer(QMainWindow):
         available = bool(self.bookmark_key and self.video_transport.frame_us is not None
                          and not self.video_frame.image.isNull())
         self.pin_button.setEnabled(available)
+        self.edit_button.setVisible(self.editor.source is not None)
+        self.edit_button.setEnabled(not self.video_frame.image.isNull())
         zoom = self.video_frame.edits.zoom
         self.fit_button.setVisible(available and zoom > 1)
         self.fit_button.setText(f"{zoom:.2f}× · Fit")
+
+    def _rotate_video(self, turns):
+        if self.editor.source is not None and not self.video_frame.image.isNull():
+            self.editor.change(self.video_frame.edits.rotate(turns))
+            self._reveal_controls()
 
     def _populate_bookmark_menu(self):
         self._reload_bookmarks(refresh=True)
@@ -1258,6 +1353,7 @@ class OphanimAVPlayer(QMainWindow):
         menu = QMenu(self)
         pin = menu.addAction("Bookmark this frame…    Ctrl+B")
         self._bookmark_actions(menu.addMenu("Saved bookmarks"))
+        menu.addMenu("Video edits").addActions(self.editor.menu.actions())
         fill = menu.addAction("Fill playback pane")
         fit = menu.addAction("Fit video")
         fit.setEnabled(self.video_frame.edits.zoom > 1)
@@ -1270,7 +1366,8 @@ class OphanimAVPlayer(QMainWindow):
             self.video_frame.fill_pane()
         elif chosen == fit:
             self.fit_button.click()
-        if playing and (not chosen or chosen in (fit, fill) or chosen in self.arrow_group.actions()):
+        if playing and (not chosen or chosen in (fit, fill) or chosen in self.arrow_group.actions()
+                        or chosen in self.editor.menu.actions()):
             self._resume_playback()
         menu.deleteLater()
 
@@ -1383,6 +1480,7 @@ class OphanimAVPlayer(QMainWindow):
             self.catalog_ready = True
             self._reload_bookmarks(refresh=True)
             self.records, folders, labels, warning = reader.snapshot
+            self.catalog_paths = {record.path for record in self.records}
             self._sort_records()
             self._set_filter_choices(folders, labels)
             if self.pending_selection is not None:
@@ -1551,6 +1649,11 @@ class OphanimAVPlayer(QMainWindow):
 
     def _playback_context_menu(self, position):
         row = next((r for r in self.records if r.path == str(self.current_path)), None)
+        if row is None and self.current_path:
+            try:
+                row = self._playback_record(self.current_path)
+            except (OSError, sqlite3.Error) as error:
+                self.statusBar().showMessage(str(error), 6000)
         if row:
             self._show_file_menu(row, [row], self.playback_label.mapToGlobal(position))
 
@@ -1575,16 +1678,19 @@ class OphanimAVPlayer(QMainWindow):
 
     def _show_file_menu(self, row, records, position):
         path = Path(row.path)
+        in_library = row.path in self.catalog_paths
         can_retry = row.kind in ("Audio", "Video") and self.speech_job is None
         menu = file_menu(self, [Path(r.path) for r in records], editor=self.editor,
                          details=lambda: self._record_details(row),
                          languages=(lambda: self._language_dialog(path)) if can_retry else None,
                          retry=(lambda: self._index_file(path, retry=True)) if can_retry else None,
                          activate=lambda: self._activate_video(row), video=row.kind == "Video",
-                         label_actions=lambda submenu: self._label_actions(submenu, records),
+                         label_actions=(lambda submenu: self._label_actions(submenu, records)) if in_library else None,
                          analyze=lambda: self._drop_options([Path(r.path) for r in records], timeline=True),
                          open_file=lambda: self._open_record(row))
-        if len(records) == 1:
+        if not in_library:
+            menu.addAction("Add to library", lambda: self._start_import([str(path)]))
+        elif len(records) == 1:
             menu.addAction("Review in map…", lambda: self._show_review_map(row))
         if len(records) == 1 and row.kind in ("Audio", "Video"):
             files = menu.addMenu("Subtitle and transcript files")
@@ -1694,6 +1800,12 @@ class OphanimAVPlayer(QMainWindow):
         show_inspection(self, "media", record.path, "\n".join(lines))
 
     def _update_actions(self, *_):
+        self._update_queue()
+        self.add_current.setEnabled(self.current_path is not None and str(self.current_path) not in self.catalog_paths
+                                    and self.import_worker is None)
+        audio = self.current_path is not None and self.stage.currentWidget() is not self.photo_view
+        self.mute_button.setEnabled(audio)
+        self.volume.setEnabled(audio)
         self.map_action.setEnabled(self.catalog_ready)
         self.map_button.setEnabled(self.catalog_ready)
         selection = self.media_list.selectionModel().selection()
@@ -1795,7 +1907,7 @@ class OphanimAVPlayer(QMainWindow):
             if (event.key() in (Qt.Key_Left, Qt.Key_Right) and self.player is self.video_transport
                     and self.stage.currentWidget() is self.video_frame and not self.seeking
                     and (watched in (self.video_frame, self.stage, self.bands, self.play_selected)
-                         or self.control_panel.isAncestorOf(watched) and watched is not self.rate)):
+                         or self.control_panel.isAncestorOf(watched) and watched not in (self.rate, self.volume))):
                 self._reveal_controls()
                 self.video_transport.step(1 if event.key() == Qt.Key_Right else -1, self.arrow_seconds)
                 return True
@@ -1803,7 +1915,7 @@ class OphanimAVPlayer(QMainWindow):
                 self._reveal_controls()
                 self.captions.button.click()
                 return True
-            if event.key() == Qt.Key_Space and (self.fullscreen_state is not None or watched is self.video_frame):
+            if event.key() == Qt.Key_Space and (self.fullscreen_state is not None or watched in (self.video_frame, self.stage)):
                 self._reveal_controls()
                 self._toggle_play()
                 return True
@@ -1823,11 +1935,15 @@ class OphanimAVPlayer(QMainWindow):
             return True
         event.setDropAction(Qt.CopyAction)
         event.accept()
-        self._drop_highlight(kind != QEvent.Drop)
+        point = self.stage.mapFromGlobal(watched.mapToGlobal(event.position().toPoint()))
+        play = self.stage.rect().contains(point) and all(
+            Path(url.toLocalFile()).suffix.lower() in LIBRARY_EXTENSIONS for url in urls)
+        self._drop_highlight(kind != QEvent.Drop and not play)
         if kind == QEvent.Drop:
             paths = list(dict.fromkeys(Path(url.toLocalFile()) for url in urls))
             # Return control to the file manager before opening our choice dialog.
-            QTimer.singleShot(0, lambda: self._drop_options(paths))
+            handler = self.open_media if play and not any(p.is_dir() for p in paths) else self._drop_options
+            QTimer.singleShot(0, self, lambda: handler(paths))
         return True
 
     def _drop_options(self, paths, *, timeline=False):
@@ -2040,12 +2156,18 @@ class OphanimAVPlayer(QMainWindow):
     def _add_folder(self) -> None:
         self._pick_media(folder=True)
 
-    def _pick_media(self, *, folder):
+    def _pick_media(self, *, folder, playback=False):
         dialog = ImportDialog(self, folder=folder)
+        if playback:
+            dialog.setWindowTitle("Open media")
+            if self.current_path and self.current_path.parent.is_dir():
+                dialog.setDirectory(str(self.current_path.parent))
         try:
             if dialog.exec() == QDialog.Accepted:
                 paths = dialog.selectedFiles()
-                if paths:
+                if paths and playback:
+                    self.open_media(paths)
+                elif paths:
                     self._start_import(paths)
         finally:
             dialog.deleteLater()
@@ -2053,6 +2175,7 @@ class OphanimAVPlayer(QMainWindow):
     def _set_import_controls(self, enabled: bool) -> None:
         self.add_files_button.setEnabled(enabled)
         self.add_folder_button.setEnabled(enabled)
+        self.add_current.setEnabled(enabled and self.current_path is not None and str(self.current_path) not in self.catalog_paths)
 
     def _start_import(self, selections):
         if self.import_worker is not None or not ready(self):
@@ -2082,6 +2205,83 @@ class OphanimAVPlayer(QMainWindow):
         rows = self._selected()
         if len(rows) == 1:
             self._open_record(rows[0])
+
+    def open_media(self, items):
+        """Open a temporary queue immediately, without waiting for a library scan."""
+        paths, skipped = [], []
+        for item in items:
+            try:
+                text = str(item)
+                if text.lower().startswith("file:"):
+                    url = QUrl(text)
+                    if not url.isValid() or not url.isLocalFile() or url.host() not in ("", "localhost"):
+                        raise ValueError("Only local media files can be opened.")
+                    url.setHost("")
+                    text = url.toLocalFile()
+                path = Path(text).expanduser().resolve(strict=True)
+                if not path.is_file() or path.suffix.lower() not in LIBRARY_EXTENSIONS:
+                    raise ValueError("Choose an audio file, video or image.")
+                paths.append(path)
+            except (OSError, ValueError, RuntimeError) as error:
+                skipped.append(f"{Path(str(item)).name} · {error}")
+        if paths:
+            self.play_queue = paths
+            self.queue_box.clear()
+            for i, path in enumerate(paths):
+                self.queue_box.addItem(f"{i+1} / {len(paths)}   {path.name}")
+                self.queue_box.setItemData(i, str(path), Qt.ToolTipRole)
+            self._play_item(0)
+        if skipped:
+            self.statusBar().showMessage(f"Could not open {len(skipped)} file(s) · {skipped[0]}", 12000)
+        return bool(paths)
+
+    def _playback_record(self, path):
+        # Look up just the requested file, even while the complete catalog loads.
+        stat = path.stat()
+        info = self.conn.execute("""SELECT id, size_bytes, mtime_ns, duration FROM media
+                                    WHERE source_path=?""", (str(path),)).fetchone()
+        if info is None and sql_table_exists(self.conn, "media_aliases"):
+            info = self.conn.execute("""
+                SELECT m.id, m.size_bytes, r.mtime_ns, m.duration FROM media_aliases a
+                JOIN media m ON m.id=a.media_id AND m.sha256=a.sha256
+                JOIN review_sources r ON r.path=a.source_path WHERE a.source_path=?
+            """, (str(path),)).fetchone()
+        matched = info and (info[1], info[2]) == (stat.st_size, stat.st_mtime_ns)
+        ext = path.suffix.lower()
+        kind = "Video" if ext in VIDEO_EXTENSIONS else "Image" if ext in IMAGE_EXTENSIONS else "Audio"
+        return Recording(str(path), path.name, str(path.parent), "", "", (), set(),
+                         "Indexed" if matched else "Playback only", info[0] if matched else None,
+                         str(path).casefold(), info[3] if matched else 0, "", kind, ext[1:].upper(),
+                         stat.st_size, stat.st_mtime_ns)
+
+    def _play_item(self, index):
+        if not 0 <= index < len(self.play_queue):
+            return
+        path = self.play_queue[index]
+        try:
+            row = self._playback_record(path)
+        except (OSError, sqlite3.Error) as error:
+            self.statusBar().showMessage(f"Cannot open {path.name} · {error}", 8000)
+            self._update_queue()
+            return
+        self.pending_selection = None
+        self.media_list.clearSelection()
+        self.queue_index = index
+        # A direct file open always starts on the requested original.
+        with QSignalBlocker(self.use_preview):
+            self.use_preview.setChecked(False)
+        self._open_record(row)
+        self._reveal_controls()
+
+    def _update_queue(self):
+        active = (len(self.play_queue) > 1 and 0 <= self.queue_index < len(self.play_queue)
+                  and self.play_queue[self.queue_index] == self.current_path)
+        self.queue_bar.setVisible(active)
+        self.previous_button.setEnabled(active and self.queue_index > 0)
+        self.next_button.setEnabled(active and self.queue_index + 1 < len(self.play_queue))
+        if active:
+            self.queue_box.setCurrentIndex(self.queue_index)
+            self.queue_box.setToolTip(str(self.current_path))
 
     def _open_record(self, record):
         if record is None:
@@ -2194,7 +2394,7 @@ class OphanimAVPlayer(QMainWindow):
             self.photo_view.update()
             QMessageBox.warning(self, "Could not display image", str(error))
         self.playback_label.setText(f"{path.name} · " + ("Detected objects" if show_boxes else "Original image"))
-        self.playback_label.show()
+        self.playback_label.setVisible(self.fullscreen_state is None)
         self.time_label.setText("Still image")
         self.position.setValue(0)
         for control in (self.position, self.rate, self.auto_skip):
@@ -2208,7 +2408,8 @@ class OphanimAVPlayer(QMainWindow):
     def _set_stage(self, audio_only):
         for control in (self.position, self.rate, self.auto_skip, self.use_preview):
             control.setEnabled(True)
-        self.playback_label.show()
+        self.playback_label.setVisible(self.fullscreen_state is None)
+        self.open_button.hide()
         self.stage.setCurrentIndex(0 if audio_only else 1)
         if audio_only:
             icon = QIcon.fromTheme("audio-headphones", self.style().standardIcon(QStyle.SP_MediaVolume))
@@ -2511,10 +2712,36 @@ class OphanimAVPlayer(QMainWindow):
     def _set_rate(self) -> None:
         self.player.set_rate(float(self.rate.currentData() or 1.0))
 
+    def _volume_changed(self, value):
+        if value:
+            self.mute_button.setChecked(False)
+        self._apply_volume()
+
+    def _apply_volume(self):
+        level = self.volume.value()
+        muted = self.mute_button.isChecked() or level == 0
+        icon = QStyle.SP_MediaVolumeMuted if muted else QStyle.SP_MediaVolume
+        self.mute_button.setIcon(self.style().standardIcon(icon))
+        self.volume.setToolTip(f"Volume · {level}%")
+        if self.player is self.video_transport:
+            self.video_transport.audio.setVolume(level / 100)
+            self.video_transport.audio.setMuted(muted)
+        elif self.current_path is not None and self.stage.currentWidget() is not self.photo_view:
+            self.audio_player.audio_set_volume(level)
+            self.audio_player.audio_set_mute(muted)
+
     def _tick(self) -> None:
         if self.current_path is None:
             return
         state = self.player.get_state()
+        if state == vlc.State.Ended and self.next_button.isEnabled():
+            self.timer.stop()
+            self._play_item(self.queue_index + 1)
+            return
+        if (self.player is self.audio_player and state == vlc.State.Playing
+                and (self.last_tick is None or self.last_tick[0] != state)):
+            # The sound server can restore its own stream volume as libVLC opens the output.
+            self._apply_volume()
         if state == vlc.State.Error:
             self.playback_label.setText(f"Could not play {self.current_path.name}")
         current_ms = max(0, self.player.get_time())
@@ -2798,8 +3025,8 @@ class OphanimAVPlayer(QMainWindow):
             self.review_map.close()
         self.event_search_timer.stop()
         self.controls_timer.stop()
-        self.settings.setValue("reviewSplitter", self.fullscreen_state[2] if self.fullscreen_state
-                               else self.review_splitter.saveState())
+        self.settings.setValue("reviewSplitter", self.suite_layout[1] if self.suite_layout else
+                               self.fullscreen_state[2] if self.fullscreen_state else self.review_splitter.saveState())
         self.speech_timer.stop()
         QApplication.instance().removeEventFilter(self)
         if self.import_worker is not None and self.import_worker.isRunning():
@@ -2825,7 +3052,10 @@ class OphanimAVPlayer(QMainWindow):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="OphanimAV review player")
+    parser.add_argument("media", nargs="*", metavar="FILE", help="Play local audio, video or images in order")
     opening = parser.add_mutually_exclusive_group()
+    opening.add_argument("--open", "--open-file", dest="open_files", nargs="+", metavar="FILE",
+                         help="Open one or more files without adding them to the library")
     opening.add_argument("--review-map", action="store_true", help="Explore the library and review local suggestions")
     opening.add_argument("--select-file", type=Path, help="Select this recording in the library")
     opening.add_argument("--retry-transcript", type=Path, help="Re-run local transcription for this recording")
@@ -2835,7 +3065,11 @@ def main() -> int:
     if any(arg.partition("=")[0] in headless_options for arg in sys.argv[1:]):
         return run_requested_inspection(parser.parse_args()) or 0
     app = QApplication(sys.argv)
+    app.setDesktopFileName("ophanim-av-player")
     args = parser.parse_args(app.arguments()[1:])
+    if args.media and (args.open_files or args.analyze_file or args.retry_transcript or args.select_file or args.review_map):
+        parser.error("Use file paths by themselves or choose a single opening mode.")
+    media = args.open_files or args.media
     derived = Path(os.environ.get("OPHANIM_AV_DERIVED", "./derived")).expanduser().resolve()
     if args.analyze_file:
         path = args.analyze_file.expanduser().resolve()
@@ -2848,7 +3082,10 @@ def main() -> int:
     selected = args.select_file or args.retry_transcript
     window = OphanimAVPlayer(derived / "catalog.sqlite3", selected.expanduser().resolve() if selected else None)
     window.pending_map = args.review_map
+    window.player_view.setChecked(bool(media))
     window.show()
+    if media:
+        QTimer.singleShot(0, window, lambda: window.open_media(media))
     if args.retry_transcript:
         QTimer.singleShot(0, lambda: window._index_file(retry_path, retry=True, interactive=False))
     if args.analyze_file:

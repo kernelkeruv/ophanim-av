@@ -3,7 +3,7 @@ a80d703b0a1823632fc84778909d01efb2de2286d31e37047910f87d1f3671e1  ./.github/work
 457f1ec0443854c143cac953abc1e0b5643e570caa605b0794e19ba6fed6c968  ./.gitignore
 f2eed41dd01d549604226c4748a30a2110bec5374dbcbe8f13735ec8849afe31  ./NOTICE.md
 20722526c09bf129ac6758b62d9bef87e02bce929b9b6a6a44bc82e472da73a1  ./PRIVACY-AUDIT.txt
-f73f87cf53adf31b0b36d97cf6795730d048fb54447e95bb277a7826451bb13f  ./README.md
+623f9b4990148c5605f7d940ffefee69c7ba430936e4681b632781d13a2dab84  ./README.md
 96bbb0b5cb819e8ca90c2c2ab891e3547db9d255d401b5bff6cfd89f10bcbed8  ./SECURITY.md
 d25c7744245b675b6a6021fe6a1fcd123e6028af1eaa38fc0d98f445aa5996df  ./assets/icons/hicolor/1024x1024/apps/ophanimav.png
 8ae4895ecc4494ea370c1d21bf58705b118291f4b1929216cc63474f988ef2fd  ./assets/icons/hicolor/128x128/apps/ophanimav.png
@@ -18,10 +18,10 @@ f244ebe15da40388170f33c2d7e308c449f3f8434c92d00654e849f622e07233  ./assets/icons
 ed2f3fb50c521027b78babb3a8891767655eda3c302e6701340dcb9290cc23c3  ./assets/ophanimav.png
 12ccaddf60ade44e445a22c1386d7dc8456dc453e00f03fbf31db775e214580f  ./config/config.env.example
 6d0c11d740935d160fc9023cdc415bde366cd271ebce8dd3ff6193e40382c0a0  ./config/models.toml.example
-c53e5016e47a74f32db43db9f9674bbdcb30214fa11c80185b3a9342ae2b16fe  ./desktop/ophanim-av-player.desktop
+dea3b5ed428f0954d605f8a001d57fac9a74f62ff42feea679875d596c21a014  ./desktop/ophanim-av-player.desktop
 8fdc9dee9727e09f36ed7ebdd227070683f00afc46cfb874dc0c49ceb988e89d  ./requirements.in
 043ae6a14422d3ccb87b586c1019a5463113877f5becce98d5497829b32cea0a  ./requirements.lock.txt
-757f463f9df6568b327dc0a7362b9c0bcd14832593c3b499b1c84130259739e6  ./scripts/install-ophanim-av.sh
+f55678e7772b40cc0881d620be69c95f793a0dfd1cdc10be52eb2ff2c4818613  ./scripts/install-ophanim-av.sh
 fe930e63679a6173f547e405ce4ad3a270885f480666ff2bb30703508b099f7b  ./scripts/launchers/ophanim-control
 9e02b889fe20dec29d92cffa68e3052121a5af4ecda37370608e3cdcb5ad1176  ./scripts/launchers/ophanim-failed
 c7613fef99fb8ec11cb00f725196ad645d2fee6e68471904a4c2e07d37c0abbe  ./scripts/launchers/ophanim-index
@@ -48,7 +48,7 @@ bb1df73d99cd69c7c64503d8903f460098652d3befd4de3b19532ef2a65d085d  ./src/file_act
 1827f0a5cf24c020b428a8117e5f1082aac017d4667e0c03492544bca3c2e105  ./src/image_fingerprint.py
 218af4db263a23ec7745192ec23d9d4715416582fbd0b96d2d356da6a116e5c8  ./src/index_control.py
 783be5366e8b1c0cbb9d72e632b0a42b1634dd052b5b594aa6ab9a642d1e3367  ./src/ophanim_av.py
-05025d65fdab65a615bc1d5823e1c72361edaec0e792ced8237ce1c5481bfbb9  ./src/player.py
+4b5055fc8746dbac848f2d173d13e784d068aa7e78f857b53b55629b9dd692cd  ./src/player.py
 ccd8f9ee72aec6f8f1571ca5d77a9308d0765904b80cbac0d386ebfc270991ad  ./src/review_bookmarks.py
 5e0d7348b435284959e31648584f60ad9451524f057a58f8119db18dae66b41d  ./src/review_captions.py
 db612c6bc17d1adfa2aaab55af7471f6febce8cc4dc5928a806ee8a7e1183afe  ./src/review_guide.py
@@ -76,6 +76,7 @@ a77aaefd370533e7942a0ca1a68e474f0a242e46dc707306ed4e4515c8fa046d  ./systemd/opha
 477f38d969910fb126a157072c152931d9e201a94aba0b0fe2cb2f05355803fd  ./tests/test_apple_profile_review.py
 cfd047d9ee5dd6ca834597bc399dd56a4e819b04ae27a86df1f6f9e116f4a464  ./tests/test_arrow_steps.py
 62197472a73a58d1461851e2ca858f224457dec5567f852001aa45e82ee72c7a  ./tests/test_catalog_edits.py
+7395cbddaa490dbac78a372ad2918e6890473a3f115708bceb23c6a9561653b6  ./tests/test_direct_playback.py
 98f101cd4b728f0d868811d7dc0e51ecc97b84f6a6f08cc61c977c896450f305  ./tests/test_import_dialog.py
 88e61f78cd46f1d0d52938bffb34e6690961590c399e31c13e532c7fd68af820  ./tests/test_index_control.py
 9bb081818936efdcdb282582e8ebb2bfe0411434c461796f10372428322ce968  ./tests/test_languages.py

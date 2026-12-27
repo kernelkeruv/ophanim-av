@@ -239,17 +239,11 @@ systemctl --user disable --now ophanim-av-index.timer
 systemctl --user stop ophanim-av-index.service
 
 printf '[8/9] Creating the KDE application launcher...\n'
-cat > "$DESKTOP_DIR/ophanim-av-player.desktop" <<EOF_DESKTOP
-[Desktop Entry]
-Type=Application
-Name=OphanimAV Review Player
-Comment=Review locally indexed media, transcripts and detected events
-Exec=$BIN_DIR/ophanim-player
-Icon=vlc
-Terminal=false
-Categories=AudioVideo;Utility;
-StartupNotify=true
-EOF_DESKTOP
+for icon in "$ROOT"/assets/icons/hicolor/*/apps/ophanimav.png; do
+    install -Dm 644 "$icon" "$HOME/.local/share/icons/${icon#"$ROOT/assets/icons/"}"
+done
+desktop-file-install --dir="$DESKTOP_DIR" --set-key=Exec --set-value="\"$BIN_DIR/ophanim-player\" %F" \
+    "$ROOT/desktop/ophanim-av-player.desktop"
 chmod 600 "$DESKTOP_DIR/ophanim-av-player.desktop"
 update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
 
@@ -290,7 +284,7 @@ Installed commands:
   ophanim-timeout 15m  Pause for 15 minutes
   ophanim-resume       Resume paused work
   ophanim-index --status  Show the current limit and job count
-  ophanim-player       Open the indexed VLC review player
+  ophanim-player [FILE...]  Open the library or play local files in order
 
 Source:
   $SOURCE_DIR

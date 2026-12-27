@@ -10,8 +10,8 @@ OphanimAV is a desktop player for reviewing recordings on your own computer. Fin
 
 These instructions cover the [multilingual review branch](https://github.com/kernelkeruv/ophanim-av/tree/feature/multilingual-review-themes). If you are setting up the player for the first time, start with [Fedora setup](#fedora-setup).
 
-1. Open `ophanim-player`. Drag a recording into the library and choose **Add to library** to start reviewing it immediately. To run local analysis as you import, select the stages you want and choose **Add and analyze**.
-2. Select a row and click **Play selected recording**, or double-click it. For photos, choose **View selected image**.
+1. In Dolphin choose **Open With → OphanimAV** for one or more local media files. You can also start `ophanim-player` and press **Ctrl+O** or drop files onto the playback area. Files opened directly from Dolphin start in **Player view**. Click **Show suite** or press **F9** to reveal the library and analysis panels.
+2. To keep a recording in the library, choose **File → Add playing file to library** or drop files onto the library pane. To play a library recording, double-click its row. For photos, choose **View selected image**.
 3. Open **Transcript → Transcribe / translate…** for speech, or **Analyze timeline…** for movement, people, objects, scene changes and sound. You can run the stages separately.
 4. Click a timestamp to return to the source. Press **Ctrl+B** on a video frame to save a bookmark. Open **Files** to find captions, previews and analysis results.
 5. Open **Review map…** with **Ctrl+Shift+M**. Choose a case, add topics under **My focus…** and try a **Quick round**.
@@ -55,11 +55,20 @@ All matching runs locally without an external agent. Review feedback changes rec
 
 ## Playback controls
 
+**File → Open media…** uses the same editable path bar as **Add files…**. Direct playback starts on the original file and leaves new files out of the catalog. Existing indexed results are available when the path, size and modification time match. You can start analysis separately.
+
+Opening several files creates a temporary queue. **Previous**, **Next** and the filename list let you move between them. Audio and video advance at the end. Photos wait for you to choose the next item.
+
 Click the picture to give the video keyboard focus. Text fields and the library retain their normal navigation keys.
 
 | Control | Action |
 | --- | --- |
-| **Space** | Pause or resume video. |
+| **Ctrl+O** | Open local video, audio or photos. |
+| **F9** | Switch between Player view and the full suite without restarting playback. |
+| **Space** | Pause or resume audio or video with the playback area in focus. |
+| **Ctrl+M** | Mute or restore sound. The volume slider applies to both video and audio. |
+| **Alt+←** / **Alt+→** | Go to the previous or next item in the queue. |
+| **Ctrl+R** / **Ctrl+Shift+R** | Rotate the video 90° clockwise or counterclockwise. |
 | **←** / **→** | Pause and step one frame. **Settings → Left / Right arrows** also offers jumps of 1, 5, 10 or 30 seconds that preserve playback state. |
 | **Ctrl + scroll** | Zoom from 1× to 8× around the pointer. Drag the enlarged image to pan. |
 | **Right-click → Fill playback pane** | Expand into the black margins while preserving proportions. The pane clips the excess. Click **Fit** to see the whole frame. |
@@ -142,7 +151,7 @@ Sound analysis checks the first audio track. A [YAMNet model](https://huggingfac
 
 ## Edit and export video
 
-Use **Video edits** or the recording's right-click menu to rotate, flip, adjust brightness, contrast or gamma, and change the visible crop. **Fit entire frame** clears the crop. **Reset all edits** restores the original view. Edits stay with each file while the window is open.
+Click **↻ 90°** to turn the video clockwise. Open its arrow menu or right-click the picture and choose **Video edits** to rotate, flip, adjust brightness, contrast or gamma, and change the visible crop. **Fit entire frame** clears the crop. **Reset all edits** restores the original view. Edits stay with each file while the window is open.
 
 **Save edited copy…** writes a separate H.264 MP4, by default in an **Ophanim edits** folder beside the source. A zoomed export uses the portion visible when saving starts at native resolution, with up to one padding pixel per axis. FFmpeg copies compatible audio and converts other tracks to AAC.
 
@@ -246,6 +255,13 @@ On Fedora, indexing and model workers share a lower-priority pool of logical CPU
 Pause controls apply to OphanimAV indexing, imports, Whisper, translation, speaker analysis, sound and visual detection. Video exports, playback and unrelated applications run independently. Settings are stored locally in `~/.local/state/ophanim-av/`.
 
 ## Command line
+
+Play files immediately, including paths with spaces, in a single window.
+
+```bash
+ophanim-player "/path/to/first clip.mp4" "/path/to/interview.wav" "/path/to/photo.jpg"
+ophanim-player --open "file:///path/to/first%20clip.mp4"
+```
 
 Use **File → Index one recording…** or `ophanim-index --file` to check a recording's SHA-256 and reuse matching speech results when available. These examples use a single local file.
 

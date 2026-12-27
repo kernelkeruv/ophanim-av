@@ -1,9 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=OphanimAV Review Player
-Comment=Review locally indexed media, transcripts and detected events
-Exec=ophanim-player
+Name=OphanimAV
+GenericName=Media Player and Reviewer
+Comment=Play audio and video, view photos, edit clips and review transcripts
+Exec=ophanim-player %F
 Icon=ophanimav
 Terminal=false
-Categories=AudioVideo;Utility;
+Categories=AudioVideo;Player;
+MimeType=video/mp4;video/x-m4v;video/x-matroska;video/webm;video/vnd.avi;video/x-msvideo;video/quicktime;video/mpeg;video/mp2t;video/ogg;audio/mpeg;audio/mp4;audio/aac;audio/flac;audio/ogg;audio/x-opus+ogg;audio/x-vorbis+ogg;audio/x-flac+ogg;audio/x-wav;audio/vnd.wave;audio/x-ms-wma;audio/x-aiff;audio/AMR;audio/vnd.audible.aax;image/jpeg;image/png;image/webp;image/bmp;image/tiff;
 StartupNotify=true
