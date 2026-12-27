@@ -21,7 +21,10 @@ from werkzeug.exceptions import HTTPException
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "src"))
 
+import photos
 import sources
+import storage
+from model_review import Reviews
 from store import MAX_FILE, Problem, Store, text
 
 PLAYABLE = {".mp4": "video/mp4", ".webm": "video/webm", ".mp3": "audio/mpeg", ".wav": "audio/wav"}
@@ -108,8 +111,9 @@ def create_app(data: Path, owner_preview=False, demo=False, *, run_worker=True, 
         if not store.cases():
             fixtures.seed(store)
     try:
-        remotes = sources.names()
-    except ValueError as error:
+        folders = storage.configure(store.data)
+        reviews = Reviews(store, preview=owner_preview)
+    except (Problem, ValueError) as error:
         raise RuntimeError(str(error)) from error
     if run_worker:
         store.recover()
@@ -206,6 +210,7 @@ def create_app(data: Path, owner_preview=False, demo=False, *, run_worker=True, 
             session.clear()
             session.permanent = True
             session["owner"] = True
+            session["reviewer"] = secrets.token_hex(16)
         return jsonify(ok=True)
 
     @app.post("/api/logout")
@@ -216,7 +221,83 @@ def create_app(data: Path, owner_preview=False, demo=False, *, run_worker=True, 
     @app.get("/api/state")
     def state():
         snapshot = store.snapshot(request.args.get("case_id") or None)
-        return jsonify(**snapshot, preview=owner_preview, remotes=remotes, model_stages=model_stages)
+        return jsonify(**snapshot, preview=owner_preview, remotes=folders.names(), model_stages=model_stages,
+                       models=reviews.state(), photos=not owner_preview and photos.enabled())
+
+    @app.get("/api/providers/guide/<topic>")
+    def provider_guide(topic):
+        guides = {"models": "PROVIDERS.md", "storage": "STORAGE.md", "photos": "GOOGLE_PHOTOS.md"}
+        if topic not in guides:
+            raise Problem("Unknown guide.", 404)
+        return send_file(HERE / guides[topic], mimetype="text/plain", as_attachment=True)
+
+    @app.post("/api/models")
+    def add_model():
+        if not (request.is_secure or origin.startswith("https://") or
+                request.host.split(":")[0] in {"127.0.0.1", "localhost"}):
+            raise Problem("Use a private HTTPS connection to add a model.", 403)
+        return jsonify(id=reviews.add(body()))
+
+    @app.delete("/api/models/<cid>")
+    def remove_model(cid):
+        reviews.remove(cid)
+        return jsonify(ok=True)
+
+    @app.post("/api/evidence/<eid>/review-preview")
+    def review_preview(eid):
+        return jsonify(reviews.prepare(eid, body(), session.get("reviewer")))
+
+    @app.post("/api/evidence/<eid>/reviews")
+    def review(eid):
+        if owner_preview or not session.get("reviewer"):
+            raise Problem("Sign in to the standalone lab to send a request.", 403)
+        return jsonify(id=reviews.submit(eid, body(), session["reviewer"]))
+
+    @app.get("/api/storage")
+    def storage_settings():
+        return jsonify(folders.state())
+
+    @app.post("/api/storage")
+    def add_storage():
+        if owner_preview:
+            raise Problem("Connect storage on a standalone lab.", 403)
+        data = body()
+        folders.add(data.get("name"), data.get("remote"), data.get("folder", ""))
+        return jsonify(ok=True)
+
+    @app.delete("/api/storage")
+    def remove_storage():
+        if owner_preview:
+            raise Problem("Manage storage on a standalone lab.", 403)
+        folders.remove(body().get("name"))
+        return jsonify(ok=True)
+
+    def require_photos():
+        if owner_preview or not photos.enabled():
+            raise Problem("Configure Google Photos on a standalone lab first.", 403)
+
+    @app.post("/api/photos")
+    def start_photos():
+        require_photos()
+        return jsonify(photos.start())
+
+    @app.post("/api/photos/selection")
+    def selected_photos():
+        require_photos()
+        return jsonify(photos.list_files(text(body().get("session"), "picker session", 256)))
+
+    @app.post("/api/cases/<case_id>/photos")
+    def import_photo(case_id):
+        require_photos()
+        data = body()
+        return jsonify(photos.import_file(store, case_id, text(data.get("session"), "picker session", 256),
+                                         text(data.get("file"), "file ID", 1024)))
+
+    @app.delete("/api/photos")
+    def close_photos():
+        require_photos()
+        photos.close(text(body().get("session"), "picker session", 256))
+        return jsonify(ok=True)
 
     @app.get("/api/hosting-guide")
     def hosting_guide():
@@ -248,7 +329,7 @@ def create_app(data: Path, owner_preview=False, demo=False, *, run_worker=True, 
     @app.get("/api/sources")
     def list_sources():
         try:
-            return jsonify(files=sources.list_files(request.args.get("alias"), request.args.get("path", "")))
+            return jsonify(files=sources.list_files(request.args.get("alias"), request.args.get("path", ""), folders))
         except (OSError, ValueError) as error:
             raise Problem("Check the selected cloud folder and server connection.") from error
 
@@ -257,7 +338,7 @@ def create_app(data: Path, owner_preview=False, demo=False, *, run_worker=True, 
         data = body()
         alias, path = data.get("alias"), data.get("path")
         try:
-            item = sources.fetch(alias, path)
+            item = sources.fetch(alias, path, folders)
             if item.relative.lower().endswith(".zip"):
                 if data.get("import_archive") is not True:
                     raise Problem("Confirm importing media from this archive.")

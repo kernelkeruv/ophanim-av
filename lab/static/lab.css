@@ -307,3 +307,18 @@ body:has(dialog[open]){overflow:hidden}
   #report dd{text-align:left}
   body,:root{background:white}
 }
+.sourcegrid .wide{min-width:0;align-self:stretch}
+.source-row .grow,.review-response,.review-result{overflow-wrap:anywhere}
+.sourcegrid .panel-head .btn{font-size:12px;min-height:32px;padding:0 11px}
+.review-image{max-width:100%;max-height:235px;object-fit:contain;background:var(--bg);border-radius:9px}
+.payload{font-size:12px;line-height:1.5;background:var(--bg);border-radius:9px;max-height:260px;overflow:auto;white-space:pre-wrap;padding:13px;margin:0}
+.review-response{white-space:pre-wrap;line-height:1.65}
+.review-result{white-space:normal;display:block;text-align:left;padding:11px 0;border-bottom:1px solid var(--line);font-size:13px;width:100%}
+.review-result span{color:var(--muted);margin-top:4px;font-weight:430}
+#host-guide{display:grid;gap:14px}
+.dialog-body summary{cursor:pointer;margin-bottom:10px;color:var(--accent)}
+.dialog-body a.text-btn{display:inline-flex}
+@media(max-width:490px){
+  .notes-head .tabs:has([data-pane=reviews]) .count{display:none}
+  .notes-head .tabs:has([data-pane=reviews]){gap:10px}
+}

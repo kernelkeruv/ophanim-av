@@ -109,6 +109,12 @@ class Store:
                     source TEXT NOT NULL, details TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS results(
                     job_id TEXT PRIMARY KEY REFERENCES jobs(id), completed TEXT NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS reviews(
+                    id TEXT PRIMARY KEY, evidence_id TEXT NOT NULL REFERENCES evidence(id),
+                    provider TEXT NOT NULL, model TEXT NOT NULL, resource TEXT NOT NULL,
+                    created TEXT NOT NULL, completed TEXT, time REAL NOT NULL, prompt TEXT NOT NULL,
+                    jpeg_sha256 TEXT, answer TEXT, error TEXT);
+                CREATE INDEX IF NOT EXISTS reviews_by_file ON reviews(evidence_id);
                 CREATE TABLE IF NOT EXISTS notes(
                     id TEXT PRIMARY KEY, evidence_id TEXT NOT NULL REFERENCES evidence(id),
                     time REAL NOT NULL, text TEXT NOT NULL, created TEXT NOT NULL);
@@ -395,6 +401,35 @@ class Store:
         _audit(db, item["case_id"], "Analysis failed" if error else "Analysis finished",
                f"{item['name']} · {job['stage']}", eid)
 
+    def begin_review(self, eid, descriptor, at, prompt, jpeg_hash):
+        """Record the proposed disclosure before the outbound call, excluding credentials."""
+        review = new_id()
+        with self.db(write=True) as db:
+            item = _one(db, "SELECT case_id,name FROM evidence WHERE id=?", eid)
+            db.execute("""INSERT INTO reviews(id,evidence_id,provider,model,resource,created,time,prompt,jpeg_sha256)
+                          VALUES(?,?,?,?,?,?,?,?,?)""",
+                       (review, eid, descriptor["provider"], descriptor["model"], descriptor["resource"],
+                        now(), at, prompt, jpeg_hash))
+            transfer = "text and one JPEG" if jpeg_hash else "text only"
+            _audit(db, item["case_id"], "AI request approved",
+                   f"{item['name']} · {descriptor['provider']} / {descriptor['model']} · {transfer}", eid)
+        return review
+
+    def end_review(self, review, answer=None, error=None):
+        with self.db(write=True) as db:
+            row = _one(db, """SELECT r.evidence_id,r.provider,r.model,e.case_id,e.name FROM reviews r
+                              JOIN evidence e ON e.id=r.evidence_id WHERE r.id=? AND r.completed IS NULL""", review)
+            db.execute("UPDATE reviews SET completed=?,answer=?,error=? WHERE id=?", (now(), answer, error, review))
+            _audit(db, row["case_id"], "AI request failed" if error else "AI response received",
+                   f"{row['name']} · {row['provider']} / {row['model']}", row["evidence_id"])
+
+    def interrupt_reviews(self):
+        # A request may have reached a paid provider. Never replay it on startup.
+        with self.db() as db:
+            pending = db.execute("SELECT id FROM reviews WHERE completed IS NULL").fetchall()
+        for row in pending:
+            self.end_review(row["id"], error="Server interrupted. Provider status unknown. No automatic retry.")
+
     def cases(self):
         with self.db() as db:
             return [dict(row) for row in db.execute("SELECT id,title,reference FROM cases ORDER BY rowid DESC")]
@@ -422,9 +457,13 @@ class Store:
                 item["events"] = sorted(({**event, "stage": stage} for stage, group in events.items()
                                          for event in group), key=lambda event: event["time"])
                 item["notes"] = []
+                item["reviews"] = []
                 item["provenance"] = []
                 if not manifest:
                     item["shared_with"] = []
+            for review in rows("""SELECT r.* FROM reviews r JOIN evidence e ON e.id=r.evidence_id
+                                  WHERE e.case_id=? ORDER BY r.rowid DESC""", case_id):
+                catalog[review.pop("evidence_id")]["reviews"].append(review)
             for source in rows("""SELECT p.* FROM provenance p JOIN evidence e ON e.id=p.evidence_id
                                   WHERE e.case_id=? ORDER BY p.rowid""", case_id):
                 source["details"] = json.loads(source["details"])

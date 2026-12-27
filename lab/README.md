@@ -2,7 +2,7 @@
 
 Cloud Lab is the single-owner web companion to [OphanimAV Reviewer](../README.md). A private server stores each case, runs the analysis queue and serves a browser workspace for images, audio and video. You can close the browser while the server finishes queued work. A paired desktop is optional.
 
-[Host the Lab over HTTPS](DEPLOY.md) · [Configure storage](DEPLOY.md#allow-selected-cloud-folders) · [Connect a workstation](DEPLOY.md#pair-the-desktop-player)
+[Host the Lab over HTTPS](DEPLOY.md) · [Configure storage](STORAGE.md) · [Connect AI models or cloud workers](PROVIDERS.md) · [Connect a workstation](DEPLOY.md#pair-the-desktop-player)
 
 ## Review a case
 
@@ -11,18 +11,23 @@ Cloud Lab is the single-owner web companion to [OphanimAV Reviewer](../README.md
 3. Select a file. **File details** shows source, intake time, media properties and the recorded SHA-256. **All metadata** includes remote paths and archive details when available. Use **Verify integrity** to compare the stored bytes against the intake hash.
 4. Click the waveform or a detection timestamp to jump to a moment. Press Space to play or pause. Arrow keys step by the estimated frame duration in video or one second in audio. **Add note** saves your observation at the current playhead time. Browser stepping and playback copies can be approximate. Check critical frames in the original.
 5. Choose **Run analysis** for scenes and motion or to repeat a stage. Select **Cloud Lab** to run on the server. To use a trusted machine with installed models, start its worker and select it under **Process on**. Check the results under **Detections** and inspect the job status under **Analysis history**.
-6. Open **Activity** to review intake, verification, analysis, sharing and download requests. **Export case** downloads a JSON manifest with the case record and successful job results, including prior runs. Use **Print report / Save PDF** for a readable summary of the current findings. Download originals separately through **File actions**.
+6. For an optional external model review, choose **AI review → New review** and preview the proposed text and any optional JPEG. Approve the displayed request only if the receiving service is authorized for that material. AI responses are stored separately from notes. The sample preview cannot send requests.
+7. Open **Activity** to review intake, verification, analysis, sharing and download requests. **Export case** downloads a JSON manifest with the case record and successful job results, including prior runs. Use **Print report / Save PDF** for a readable summary of the current findings. Download originals separately through **File actions**.
 
 ## Choose how data reaches the Lab
 
 | Source | Workflow |
 | --- | --- |
-| Google Drive, compatible iCloud Drive accounts or other rclone storage | Enable a fixed server-side folder. Browse and select individual files or supported ZIP exports. Credentials stay on the server. |
-| Google Photos | Choose delivery to Drive in Google Takeout, then select a small export ZIP from that Drive folder. The server can process it without a desktop download. A phone photo picker can also send selected files. |
-| iCloud Photos | Put exported unmodified originals in connected storage or use the phone photo picker. Keep both the image and MOV for Live Photos. A picker may convert media or remove metadata. |
+| OneDrive, Google Drive, iCloud Drive, Dropbox, S3, Azure Blob, GCS and other [supported storage](STORAGE.md) | Enable a fixed server-side folder or choose subfolders within a server-approved account. Browse and select individual files or supported ZIP exports. Credentials stay on the server. |
+| Google Photos | Use [Google Photos Picker](GOOGLE_PHOTOS.md) for selected photos and videos. Google strips photo location data and transcodes video. For an export, choose delivery to Drive in Google Takeout, then select a small export ZIP from that Drive folder. The server can process it without a desktop download. A phone photo picker can also send selected files. |
+| iCloud Photos | Connect a [read-only album](STORAGE.md#apple-icloud-drive-and-photos) on compatible accounts. You can also put exported unmodified originals in connected storage or use the phone photo picker. Keep both the image and MOV for Live Photos. A picker may convert media or remove metadata. |
 | OphanimAV desktop | Pair the computer once. Select files and choose **File → Upload selection to lab…**. The desktop sends originals after confirmation. Notes stay with the library in which they were created. |
 
 Cloud transfers are selected snapshots. Photo libraries have no automatic synchronization. Repeated copies of the same bytes are skipped within a case. For a ZIP, the Lab records the archive hash and original member paths. Retain the export separately with all metadata and sidecars. The Lab stores individual media, previews, analysis and notes.
+
+## Add model APIs or compute
+
+In **Sources & devices**, choose **Add model** for OpenAI, Anthropic Claude, Google Gemini, Azure OpenAI, Vertex AI Express, Amazon Bedrock, Mistral, Groq, DeepSeek, xAI or OpenRouter. Choose a model available to your developer account. **Cloud workers** can run the analysis queue on a trusted VM or paired computer. See [authorization, costs, data sharing and deployment](PROVIDERS.md).
 
 ## Processing and evidence limits
 

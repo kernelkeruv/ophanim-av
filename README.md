@@ -1,6 +1,6 @@
 # OphanimAV Reviewer
 
-**[Ophanim AV Cloud Lab](lab/README.md)** brings case review to a web browser. Run analysis on a private server, bring media in directly from connected storage, and pair the desktop player to upload originals or process selected jobs. [Hosting instructions](lab/DEPLOY.md) cover HTTPS, storage, backups and device access.
+**[Ophanim AV Cloud Lab](lab/README.md)** brings case review to a web browser. Run analysis on a private server, bring media in directly from connected storage, and pair the desktop player to upload originals or process selected jobs. See [model APIs and compute workers](lab/PROVIDERS.md), [storage accounts](lab/STORAGE.md), [Google Photos Picker](lab/GOOGLE_PHOTOS.md) and [private HTTPS hosting](lab/DEPLOY.md).
 
 OphanimAV is a desktop player for reviewing recordings on your own computer. Find a spoken phrase, compare a translation, check who spoke, or step through video one frame at a time. Mark the moments you want to revisit. Captions, review decisions and analysis stay separate from the source media.
 
@@ -47,7 +47,7 @@ Choose **Cloud import…** in the recording library, or drop a downloaded ZIP in
 2. Check the selection and available space. All listed files start checked. Filtering keeps existing checks. Choose **Select only shown** to limit the import to your search results.
 3. Choose **Import** to review later, or **Import and analyze…** to choose local analysis stages after copying. Photos support object detection. Videos also support scene and motion analysis. Audio and video with sound support speech and sound analysis. The usual [local models](#prepare-local-models) are required for those stages.
 
-For a direct storage connection, install [rclone](https://rclone.org/) and configure a remote outside OphanimAV with `rclone config`. Use read-only access where available. Check that `rclone listremotes` works without prompting. Choose **Browse a configured rclone remote…**, select the remote and enter a relative path such as `Camera/2025`. **List files** scans that folder recursively. A blank path lists the entire remote. Only checked media files are downloaded. Download ZIP exports separately before opening them. Google Photos and iCloud Photos use downloads or exports.
+For a direct storage connection, install [rclone](https://rclone.org/) and configure a remote outside OphanimAV with `rclone config`. Use read-only access where available. Check that `rclone listremotes` works without prompting. Choose **Browse a configured rclone remote…**, select the remote and enter a relative path such as `Camera/2025`. **List files** scans that folder recursively. A blank path lists the entire remote. Only checked media files are downloaded. Download ZIP exports separately before opening them. In the browser Lab you can also use [Google Photos Picker](lab/GOOGLE_PHOTOS.md) or [supported iCloud albums](lab/STORAGE.md#apple-icloud-drive-and-photos).
 
 ### Where copies go
 

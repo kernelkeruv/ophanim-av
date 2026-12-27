@@ -55,7 +55,7 @@ The service listens on `127.0.0.1:3000`. Configure your service manager to run t
 
 ## Allow selected cloud folders
 
-The server can copy selected recordings and ZIP exports directly from an enabled storage folder. Google Drive authorization covers files in Drive. Google Photos and iCloud Photos have no automatic account sync here. For those libraries, use the export routes below or choose individual files in a phone browser.
+The server can copy selected recordings and ZIP exports directly from an enabled storage folder. See [storage setup](STORAGE.md) for OneDrive, Google Drive, iCloud Drive, iCloud Photos albums, Dropbox and object storage. Set `OPHANIM_LAB_STORAGE_ROOTS` to allow the owner to manage subfolders. Google Photos has a separate [Picker API setup](GOOGLE_PHOTOS.md). The Lab copies only selected media. It does not continuously mirror a photo library.
 
 To let the Lab fetch media from Google Drive or another rclone provider, prepare a dedicated rclone configuration on a trusted machine. Prefer read-only access at the provider. The Lab needs a remote that can list and read files without an interactive prompt.
 
@@ -99,6 +99,10 @@ python lab/device.py cases
 ```
 
 In the player, select recordings, open **File → Upload selection to lab…** and verify the destination. Only the selected originals are copied. To retrieve a file, grant access from its **File actions** menu, then use `python lab/device.py pull EVIDENCE_ID --derived "$OPHANIM_AV_DERIVED"` with your private library path. Each device can see all case names and references, upload files, and download its own newly added originals and any explicitly shared or assigned to it. Revoke access from **Sources & devices** if the machine or its token is lost. Revocation cannot recall files already downloaded.
+
+## External APIs and compute workers
+
+[Connect models and cloud compute](PROVIDERS.md) covers API keys, Azure, Google Cloud, AWS, paired computers and the separate worker container. Compose uses a private model key directory under `/sources`. Native deployments must set `OPHANIM_LAB_MODEL_DIR` to use saved connections. Protect all credentials separately from case backups. Before approving an external review, check the prompt, any image, the model, the recipient’s retention rules and expected costs.
 
 ## Optional model analysis
 

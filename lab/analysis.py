@@ -210,7 +210,7 @@ def _inspect_av(path, work):
 
 
 @_safe
-def make_preview(path: Path, destination: Path) -> None:
+def make_preview(path: Path, destination: Path, *, at: float = 0) -> None:
     """Write a metadata-free JPEG in the correct display orientation."""
     if path == destination.resolve() or path.suffix.lower() in AUDIO_EXTENSIONS:
         raise AnalysisError("Choose a separate preview destination for a photo or video.")
@@ -220,7 +220,7 @@ def make_preview(path: Path, destination: Path) -> None:
             photo, _ = _photo(path, 720)
             photo.save(output, quality=86)
         else:
-            _ffmpeg(path, "-map", "0:V:0", "-map_metadata", "-1", "-frames:v", "1", "-vf", _scale(720),
+            _ffmpeg(path, "-ss", str(at), "-map", "0:V:0", "-map_metadata", "-1", "-frames:v", "1", "-vf", _scale(720),
                     "-q:v", "3", "-update", "1", output, timeout=25)
         output.replace(destination)
 
