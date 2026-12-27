@@ -5,12 +5,22 @@ from pathlib import Path
 import subprocess
 import sys
 
+from catalog_schema import IMAGE_EXTENSIONS
+from image_fingerprint import HEIF_EXTENSIONS
 
+PHOTO_FILTER = " ".join("*" + ext for ext in sorted(IMAGE_EXTENSIONS | {".gif"}))
 INSPECTIONS = {
     "media": ("Media metadata", "Media files (*)"),
-    "image": ("Image fingerprint", "Images (*.jpg *.jpeg *.png *.webp *.bmp *.tif *.tiff *.gif);;All files (*)"),
+    "image": ("Image fingerprint", f"Images ({PHOTO_FILTER});;All files (*)"),
     "profile": ("Apple profile or MDM record", "Apple records (*.plist *.mobileconfig *.mobileprovision *.provisionprofile *.p7m *.p7s *.json);;All files (*)"),
 }
+
+
+def image_command(path):
+    # Fedora provides contrib for system Python. The HEIF decoder is installed
+    # in the application's own environment.
+    python = sys.executable if Path(path).suffix.lower() in HEIF_EXTENSIONS else "/usr/bin/python3"
+    return [python, "-I", str(Path(__file__).with_name("image_fingerprint.py")), "--", str(path)]
 
 
 def add_inspection_arguments(parser):
@@ -26,9 +36,7 @@ def run_requested_inspection(args):
             continue
         try:
             if kind == "image":
-                worker = Path(__file__).with_name("image_fingerprint.py")
-                # Fedora packages its contrib modules for the system interpreter.
-                return subprocess.run(["/usr/bin/python3", "-I", str(worker), "--", str(path)]).returncode
+                return subprocess.run(image_command(path)).returncode
             if kind == "media":
                 from apple_media_review import inspect_media
                 print(inspect_media(path))
@@ -71,7 +79,8 @@ def show_inspection(window, kind, path, heading=""):
     process.finished.connect(finished)
     process.errorOccurred.connect(lambda error: report.setPlainText(prefix + process.errorString()))
     if kind == "image":
-        process.start("/usr/bin/python3", ["-I", str(Path(__file__).with_name("image_fingerprint.py")), "--", path])
+        program, *arguments = image_command(path)
+        process.start(program, arguments)
     else:
         process.start(sys.executable, [str(Path(__file__).resolve()), f"--inspect-{kind}", path])
     try:

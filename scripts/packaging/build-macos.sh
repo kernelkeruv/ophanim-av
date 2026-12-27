@@ -7,7 +7,7 @@ VERSION="${OPHANIM_AV_VERSION:-0.1.0}"
 OUT="$ROOT/dist/macos"
 
 python -m pip install --upgrade pip
-python -m pip install pyinstaller
+python -m pip install pyinstaller 'pillow-heif>=1.0'
 
 rm -rf "$ROOT/build" "$ROOT/dist/OphanimAV" "$ROOT/dist/OphanimAV.app"
 mkdir -p "$OUT"
