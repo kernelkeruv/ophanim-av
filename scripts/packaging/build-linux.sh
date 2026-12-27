@@ -11,7 +11,7 @@ rm -rf "$OUT" "$STAGE"
 mkdir -p "$OUT" "$STAGE$APP_DIR" "$STAGE/usr/bin" "$STAGE/usr/share/applications"
 
 sudo apt-get update
-sudo apt-get install -y ruby ruby-dev rpm zstd
+sudo apt-get install -y libarchive-tools ruby ruby-dev rpm zstd
 sudo gem install --no-document fpm
 
 cp -a "$ROOT/src" "$STAGE$APP_DIR/"
